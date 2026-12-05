@@ -9,7 +9,7 @@ std::size_t capacity(LinearPolicy, LinearPolicy, bool, int, int last) {
 }
 
 volta::RowScaled matrix(const Weight& w) {
-    return {reinterpret_cast<const __nv_fp8_e4m3*>(w.qdata),
+    return {static_cast<const std::uint8_t*>(w.qdata),
             reinterpret_cast<const volta::Bf16*>(w.scales)};
 }
 

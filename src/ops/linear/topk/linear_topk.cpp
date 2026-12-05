@@ -58,6 +58,24 @@ void execute(const Tensor& hidden, const Weight& head, detail::LinearTopKProfile
 }
 } // namespace
 
+std::size_t detail::linear_topk_capacity(LinearTopKProfile profile, int head_rows, int min_columns,
+                                 int max_columns) {
+    if (min_columns < 1 || max_columns < min_columns)
+        throw std::invalid_argument("linear_topk workspace: invalid column interval");
+    WorkspaceLayoutBuilder layout;
+    for_each_linear_topk_extent(
+        min_columns, max_columns, linear_topk_large_threshold(profile), [&](int columns) {
+            const auto plan = select_linear_topk(profile, columns);
+            auto scope      = layout.scope();
+            if (plan.row_window && plan.row_window < head_rows)
+                (void)layout.alloc(DType::I64, {16, columns}, 256);
+            (void)allocate_linear_topk_workspace(
+                layout, plan.row_window ? std::min(head_rows, plan.row_window) : head_rows, columns,
+                plan.rows_per_producer);
+        });
+    return layout.peak_bytes();
+}
+
 std::size_t linear_topk_workspace_capacity_bytes(QType type, std::int32_t rows, std::int32_t k,
                                                  std::int32_t first, std::int32_t last) {
     return detail::linear_topk_capacity(detail::select_linear_topk_profile(type, rows, k), rows,

@@ -72,21 +72,4 @@ LinearTopKPlan select_linear_topk(LinearTopKProfile profile, int columns) {
     throw std::logic_error("linear_topk: unknown profile");
 }
 
-std::size_t linear_topk_capacity(LinearTopKProfile profile, int head_rows, int min_columns,
-                                 int max_columns) {
-    if (min_columns < 1 || max_columns < min_columns)
-        throw std::invalid_argument("linear_topk workspace: invalid column interval");
-    WorkspaceLayoutBuilder layout;
-    for_each_linear_topk_extent(
-        min_columns, max_columns, linear_topk_large_threshold(profile), [&](int columns) {
-            const auto plan = select_linear_topk(profile, columns);
-            auto scope      = layout.scope();
-            if (plan.row_window && plan.row_window < head_rows)
-                (void)layout.alloc(DType::I64, {16, columns}, 256);
-            (void)allocate_linear_topk_workspace(
-                layout, plan.row_window ? std::min(head_rows, plan.row_window) : head_rows, columns,
-                plan.rows_per_producer);
-        });
-    return layout.peak_bytes();
-}
 } // namespace ninfer::ops::detail

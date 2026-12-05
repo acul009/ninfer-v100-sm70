@@ -1,6 +1,8 @@
 #pragma once
 
+#include "ops/common/cuda/reduce.cuh"
 #include "ops/common/numeric/math.cuh"
+#include "ops/common/quant/fp8.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
@@ -18,10 +20,10 @@ struct Dense {
 };
 
 struct RowScaled {
-    const __nv_fp8_e4m3* codes;
+    const std::uint8_t* codes;
     const Bf16* scales;
 
-    __device__ float value(std::int64_t index) const { return float(codes[index]); }
+    __device__ float value(std::int64_t index) const { return common::decode_e4m3(codes[index]); }
 
     __device__ float scale(int row) const { return float(scales[row]); }
 };
@@ -36,17 +38,26 @@ __device__ float dot(Matrix matrix, int row, int width, const Bf16* input) {
 }
 
 template <class Matrix>
+__device__ float down_row(Matrix weights, int row, int width, const Bf16* input, float* sums) {
+    float partial = 0.f;
+    for (int k = threadIdx.x; k < width; k += blockDim.x)
+        partial = fmaf(weights.value(std::int64_t(row) * width + k), float(input[k]), partial);
+    return common::block_reduce_sum<256>(partial, sums) * weights.scale(row);
+}
+
+template <class Matrix>
 __global__ void down(Matrix weights, Dense injection, const Bf16* input, int width, int rank,
                      Bf16* activation, float* coefficients) {
+    __shared__ float sums[8];
     const auto token = std::int64_t(blockIdx.x);
-    const int row    = blockIdx.y * 4 + threadIdx.x / 32;
+    const int row    = blockIdx.y;
     const auto* z    = input + token * width * 4;
     if (row < rank) {
-        const float a = dot(weights, row, width * 4, z) * .25f;
-        if (threadIdx.x % 32 == 0) activation[token * rank + row] = common::silu(a);
-    } else if (coefficients && row < rank + 4) {
-        const float b = dot(injection, row - rank, width * 4, z);
-        if (threadIdx.x % 32 == 0)
+        const float a = down_row(weights, row, width * 4, z, sums) * .25f;
+        if (threadIdx.x == 0) activation[token * rank + row] = common::silu(a);
+    } else {
+        const float b = down_row(injection, row - rank, width * 4, z, sums);
+        if (threadIdx.x == 0)
             coefficients[token * 4 + row - rank] = 2.f * common::sigmoid(b * .25f);
     }
 }
@@ -70,7 +81,7 @@ __global__ void up(Matrix weights, const Bf16* activation, const Bf16* input, in
 template <class Matrix>
 void launch(Matrix d, Matrix u, Dense injection, const Bf16* z, int width, int rank, int columns,
             Bf16* activation, Bf16* output, float* coefficients, cudaStream_t stream) {
-    down<<<dim3(columns, (rank + (coefficients ? 4 : 0) + 3) / 4), 128, 0, stream>>>(
+    down<<<dim3(columns, rank + (coefficients ? 4 : 0)), 256, 0, stream>>>(
         d, injection, z, width, rank, activation, coefficients);
     CUDA_CHECK(cudaGetLastError());
     up<<<dim3(columns, (width + 3) / 4), 128, 0, stream>>>(u, activation, z, width, rank, output);
