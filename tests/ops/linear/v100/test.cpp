@@ -23,6 +23,9 @@ int main(int argc, char** argv) {
     std::vector<linear::Invocation> head{{1, linear::CallForm::A16Convenience}};
     linear::add_shape(suite, fp8, linear::ActivationRecipe::Hashed, linear_weights::make_fp8_weight,
                       {248320, 2048, 887U, linear::Comparison::Sampled, false, head});
+    linear::add_shape(suite, QType::Q4_G64_FP16, linear::ActivationRecipe::Hashed,
+                      linear_weights::make_q4_g64_fp16_weight,
+                      {248320, 2048, 881U, linear::Comparison::Sampled, false, head});
     for (std::vector<int> segments : {std::vector{512, 512, 128, 4096, 4096, 512},
                                       std::vector{8192, 4096}, std::vector{512, 512, 128}}) {
         int start = 0;
@@ -55,5 +58,24 @@ int main(int argc, char** argv) {
         linear_swiglu::add_profile(suite, {type, 1024, 2048, 512, 971U, Policy::A16Only}, tokens,
                                    graph);
     }
+    // Qwen4-35B DFlash2 feature projection, Q/K/V parent, and fused gate/up.
+    constexpr auto q8 = QType::Q8_G32_FP16;
+    linear::add_shape(suite, q8, linear::ActivationRecipe::Hashed,
+                      linear_weights::make_q8_g32_fp16_weight,
+                      {2048, 10240, 1009U, linear::Comparison::Sampled, true, calls});
+    linear_split::Profile draft_split{2048,
+                                      {{q8, 2560, 347U}},
+                                      {2048, 256, 256},
+                                      {{0, 2048}, {2048, 256}, {2304, 256}},
+                                      {1.0 / 256, 1.0 / 256, 2.0 / 256}};
+    draft_split.binding        = linear_split::Binding::LinearInputs;
+    draft_split.zero_workspace = true;
+    linear_split::add_profile(suite, draft_split,
+                              {{.t = 1, .input_seed = 349U, .full_rows = true},
+                               {.t = 5, .graph = true, .input_seed = 349U}});
+    constexpr std::array draft_widths{2, 8};
+    constexpr std::array draft_graph{8};
+    linear_swiglu::add_profile(suite, {q8, 12288, 2048, 6144, 1601U, Policy::A16Only}, draft_widths,
+                               draft_graph);
     return suite.main(argc, argv);
 }

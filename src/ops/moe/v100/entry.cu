@@ -6,6 +6,7 @@
 #include "ops/moe/workspace.h"
 
 #include <cuda_bf16.h>
+#include <cub/block/block_radix_sort.cuh>
 
 namespace ninfer::ops {
 namespace {
@@ -22,14 +23,44 @@ struct Matrix {
     const unsigned char* fp8{};
     const BF* scale{};
 
-    __device__ float value(int row, int k, int width) const {
-        if (fp8) return common::decode_e4m3(fp8[row * width + k]);
-        unsigned byte      = packed.codes[(row * width + k) / 2];
-        unsigned code      = (byte >> ((k & 1) * 4)) & 15;
-        const float lut[8] = {0, .5f, 1, 1.5f, 2, 3, 4, 6};
-        float mag          = lut[code & 7];
-        return (code & 8 ? -mag : mag) *
-               common::decode_e4m3(packed.scales[common::nvfp4_scale_byte_offset(row, k / 16, width)]);
+    // Each lane consumes eight adjacent columns. A warp reads 128 contiguous code bytes
+    // and uses each decoded group scale for the eight nibbles in its word.
+    template <int Width>
+    __device__ __forceinline__ float dot8(int row, int k, const float (&input)[8],
+                                          float acc) const {
+        if (fp8) {
+            const uint2 words = *reinterpret_cast<const uint2*>(fp8 + row * Width + k);
+#pragma unroll
+            for (int pair = 0; pair < 4; ++pair) {
+                unsigned word  = pair < 2 ? words.x : words.y;
+                float2 weights = common::fp8_code2_to_float2(word >> (16 * (pair & 1)));
+                acc            = fmaf(weights.x, input[2 * pair], acc);
+                acc            = fmaf(weights.y, input[2 * pair + 1], acc);
+            }
+        } else {
+            unsigned codes =
+                *reinterpret_cast<const unsigned*>(packed.codes + (row * Width + k) / 2);
+            float scale = common::decode_e4m3(
+                packed.scales[common::nvfp4_scale_byte_offset(row, k / 16, Width)]);
+#pragma unroll
+            for (int group = 0; group < 2; ++group) {
+                unsigned nibbles = codes >> (16 * group);
+                // The low byte of every E2M1 value in binary16 is zero.
+                unsigned high = __byte_perm(0x3e3c3800u, 0x46444240u, nibbles & 0x7777u);
+                high |= __byte_perm(nibbles << 4, nibbles, 0x5140) & 0x80808080u;
+#pragma unroll
+                for (int pair = 0; pair < 2; ++pair) {
+                    unsigned bits = __byte_perm(0, high, pair == 0 ? 0x5040 : 0x7060);
+                    __half2_raw halves;
+                    halves.x = bits;
+                    halves.y = bits >> 16;
+                    float2 w = __half22float2(__half2(halves));
+                    acc = fmaf(w.x * scale, input[4 * group + pair * 2], acc);
+                    acc = fmaf(w.y * scale, input[4 * group + pair * 2 + 1], acc);
+                }
+            }
+        }
+        return acc;
     }
 
     __device__ float scale_dot(float sum, int row) const {
@@ -58,35 +89,51 @@ __global__ void score(const BF* x, const BF* control, float* scores, bool shared
     if (!(threadIdx.x % 32)) scores[blockIdx.y * (E + 1) + row] = v;
 }
 
+constexpr int select_threads = 128;
+
 __global__ void select(const float* scores, int* ids, float* coeff, float* shared,
                        kernel::TokenValidity validity) {
-    const int t       = blockIdx.x;
+    constexpr int per_thread = E / select_threads;
+    using Sort               = cub::BlockRadixSort<float, select_threads, per_thread, int>;
+    __shared__ typename Sort::TempStorage scratch;
+    __shared__ float top_scores[K], weights[K];
+
+    const int t = blockIdx.x, lane = threadIdx.x;
     const bool active = validity.contains(t);
     scores += t * (E + 1);
-    shared[t] = active ? 1.f / (1.f + expf(-scores[E])) : 0;
+    if (lane == 0) shared[t] = active ? 1.f / (1.f + expf(-scores[E])) : 0;
     if (!ids) return;
-    ids += t * K;
-    coeff += t * K;
-    int winners[K];
-    for (int i = 0; i < K; ++i) winners[i] = -1;
-    if (active) {
-        for (int e = 0; e < E; ++e) {
-            int pos = K;
-            while (pos && (winners[pos - 1] < 0 || scores[e] > scores[winners[pos - 1]])) --pos;
-            if (pos < K) {
-                for (int i = K - 1; i > pos; --i) winners[i] = winners[i - 1];
-                winners[pos] = e;
-            }
+    if (!active) {
+        if (lane < K) {
+            ids[t * K + lane]   = -1;
+            coeff[t * K + lane] = 0;
         }
+        return;
     }
-    float total = 0;
-    for (int i = 0; i < K; ++i) {
-        ids[i]   = winners[i];
-        coeff[i] = active ? expf(scores[winners[i]] - scores[winners[0]]) : 0;
-        total += coeff[i];
+
+    // BlockRadixSort is stable. Present equal scores in ascending expert-ID order.
+    float logits[per_thread];
+    int experts[per_thread];
+#pragma unroll
+    for (int j = 0; j < per_thread; ++j) {
+        int id     = lane * per_thread + j;
+        logits[j]  = scores[id] == 0.f ? 0.f : scores[id];
+        experts[j] = id;
     }
-    if (active)
-        for (int i = 0; i < K; ++i) coeff[i] /= total;
+    Sort(scratch).SortDescendingBlockedToStriped(logits, experts);
+    if (lane < K) {
+        ids[t * K + lane] = experts[0];
+        top_scores[lane]  = logits[0];
+    }
+    __syncthreads();
+    if (lane < K) weights[lane] = expf(top_scores[lane] - top_scores[0]);
+    __syncthreads();
+    if (lane < K) {
+        float total = 0.f;
+#pragma unroll
+        for (int j = 0; j < K; ++j) total += weights[j];
+        coeff[t * K + lane] = weights[lane] / total;
+    }
 }
 
 struct Assignments {
@@ -123,10 +170,17 @@ __global__ void product(const BF* x, ExpertMatrixDeviceView bank, Matrix shared,
         return;
     }
     float gate = 0, up = 0;
-    for (int k = threadIdx.x % 32; k < H; k += 32) {
-        float v = __bfloat162float(x[t * H + k]);
-        gate    = fmaf(m.value(row, k, H), v, gate);
-        up      = fmaf(m.value(row + I, k, H), v, up);
+    for (int k = 8 * (threadIdx.x % 32); k < H; k += 8 * 32) {
+        uint4 words      = *reinterpret_cast<const uint4*>(x + t * H + k);
+        unsigned pairs[] = {words.x, words.y, words.z, words.w};
+        float values[8];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            values[j * 2]     = __uint_as_float(pairs[j] << 16);
+            values[j * 2 + 1] = __uint_as_float(pairs[j] & 0xffff0000u);
+        }
+        gate = m.dot8<H>(row, k, values, gate);
+        up   = m.dot8<H>(row + I, k, values, up);
     }
     gate = m.scale_dot(sum(gate), row);
     up   = m.scale_dot(sum(up), row + I);
@@ -145,9 +199,14 @@ __global__ void project_down(const float* intermediate, ExpertMatrixDeviceView b
     for (int slot = 0; active && slot < a.slots(); ++slot) {
         Matrix m{};
         if (!a.matrix(t, slot, bank, shared, m)) continue;
-        float dot = 0;
-        for (int k = threadIdx.x % 32; k < I; k += 32)
-            dot = fmaf(m.value(row, k, I), intermediate[(t * a.slots() + slot) * I + k], dot);
+        float dot      = 0;
+        const float* x = intermediate + (t * a.slots() + slot) * I;
+        for (int k = 8 * (threadIdx.x % 32); k < I; k += 8 * 32) {
+            float4 lo      = *reinterpret_cast<const float4*>(x + k);
+            float4 hi      = *reinterpret_cast<const float4*>(x + k + 4);
+            float values[] = {lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w};
+            dot            = m.dot8<I>(row, k, values, dot);
+        }
         const float coefficient =
             slot == a.routed_slots ? a.shared_coefficients[t] : a.coefficients[t * K + slot];
         total       = fmaf(m.scale_dot(sum(dot), row), coefficient, total);
@@ -216,7 +275,7 @@ void route(const Tensor& x, const Weight& control, ExpertRoutes routes, Tensor s
         static_cast<const BF*>(x.data), static_cast<const BF*>(control.qdata),
         static_cast<float*>(scores.data), shared_only);
     CUDA_CHECK(cudaGetLastError());
-    select<<<n, 1, 0, exec.stream()>>>(
+    select<<<n, select_threads, 0, exec.stream()>>>(
         static_cast<const float*>(scores.data), static_cast<int*>(routes.ids.data),
         static_cast<float*>(routes.coefficients.data), static_cast<float*>(shared.data), validity);
     CUDA_CHECK(cudaGetLastError());

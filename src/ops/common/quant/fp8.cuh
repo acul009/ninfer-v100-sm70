@@ -48,9 +48,18 @@ __device__ __forceinline__ unsigned fp8_e4m3x2_to_bf16x2_bits(unsigned packed) {
 }
 
 __device__ __forceinline__ float decode_e4m3(std::uint8_t storage) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
+    // The widened FP16 bit pattern represents the E4M3 magnitude divided by 256,
+    // including signed zero and subnormals. E4M3 reserves the largest code for NaN.
+    const unsigned magnitude = storage & 0x7fu;
+    const unsigned sign = (unsigned(storage) & 0x80u) << 8;
+    const unsigned bits = (magnitude == 0x7fu ? 0x7e00u : magnitude << 7) | sign;
+    return __half2float(__ushort_as_half(static_cast<unsigned short>(bits))) * 256.0F;
+#else
     __nv_fp8x2_e4m3 value;
     value.__x = static_cast<std::uint16_t>(storage) | (static_cast<std::uint16_t>(storage) << 8);
     return static_cast<float2>(value).x;
+#endif
 }
 
 __device__ __forceinline__ float2 fp8_code2_to_float2(std::uint16_t storage) {
