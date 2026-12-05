@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/platform.h"
 #include "ops/linear_attention/gated_delta_net/input_conv/fp8/launch.h"
 #include "ops/linear_attention/gated_delta_net/input_conv/plan.h"
 #include "ops/linear/kernels/fp8/fp8_a8_plan.h"
@@ -20,6 +21,7 @@ Scratch allocate_workspace(Allocator& allocator, const WeightProfile& weights, P
     Scratch out;
     if (materialized_snapshot)
         out.projected = allocator.alloc(DType::BF16, {weights.geometry.channels(), columns}, 256);
+    if constexpr (NINFER_TARGET_V100) return out;
     if (plan.compute == Compute::A8)
         out.fp8 = allocate_fp8_a8_workspace(
             allocator, columns, weights.geometry.input_rows,

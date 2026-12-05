@@ -45,11 +45,15 @@ inline const ReductionCriterion& projection_conv_criterion(Profile profile,
                                                 : kGdnInputProjConvSnapshotA16Tolerance;
 }
 
-inline constexpr Profile profiles[]{{QType::Q4_G64_FP16, 5120, "q4_q5"},
-                                    {QType::Q8_G32_FP16, 2048, "q8"},
-                                    {QType::Q8_G32_FP16, 2560, "q8"},
-                                    {QType::NVFP4, 5120, "nvfp4"},
-                                    {QType::FP8_E4M3FN_ROW_BF16, 5120, "fp8"}};
+inline constexpr Profile profiles[]{
+#if !NINFER_TARGET_V100
+    {QType::Q4_G64_FP16, 5120, "q4_q5"},
+    {QType::Q8_G32_FP16, 2048, "q8"},
+    {QType::Q8_G32_FP16, 2560, "q8"},
+    {QType::NVFP4, 5120, "nvfp4"},
+#endif
+    {QType::FP8_E4M3FN_ROW_BF16, 5120, "fp8"},
+};
 
 inline constexpr Profile fp8_n12288_k2048{QType::FP8_E4M3FN_ROW_BF16, 2048, "fp8"};
 inline constexpr Profile local_profile{QType::Q8_G32_FP16, 2560, "q8_local", 1024};

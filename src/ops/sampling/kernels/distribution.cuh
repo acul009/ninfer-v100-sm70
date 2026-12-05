@@ -12,6 +12,17 @@
 #include <math_constants.h>
 
 namespace ninfer::ops::sampling_detail {
+__device__ __forceinline__ unsigned warp_max_key(unsigned key) {
+#if __CUDA_ARCH__ >= 800
+    return __reduce_max_sync(0xffffffffU, key);
+#else
+    for (int delta = 16; delta; delta /= 2)
+        key = max(key, __shfl_xor_sync(0xffffffffU, key, delta));
+    return key;
+#endif
+}
+
+
 using namespace common;
 
 inline constexpr int kSamplerCandidateCap         = 20;

@@ -17,6 +17,13 @@ struct Trace {
 };
 
 Trace trace;
+
+bool fail_index_copy() {
+    if (!trace.active || trace.failed || trace.failure != Failure::IndexCopy || trace.copies != 1)
+        return false;
+    trace.failed = true;
+    return true;
+}
 } // namespace
 
 extern "C" {
@@ -35,7 +42,10 @@ cudaError_t CUDARTAPI cudaMemcpyAsync(void* to, const void* from, std::size_t by
                                       cudaMemcpyKind kind, cudaStream_t stream) {
     static const auto real = ninfer::test::next_symbol<cudaError_t (*)(
         void*, const void*, std::size_t, cudaMemcpyKind, cudaStream_t)>("cudaMemcpyAsync");
-    const auto result      = real(to, from, bytes, kind, stream);
+#if CUDART_VERSION < 13000
+    if (fail_index_copy()) return cudaErrorInvalidValue;
+#endif
+    const auto result = real(to, from, bytes, kind, stream);
     if (trace.active && result == cudaSuccess) {
         trace.pending = true;
         ++trace.copies;
@@ -43,6 +53,7 @@ cudaError_t CUDARTAPI cudaMemcpyAsync(void* to, const void* from, std::size_t by
     return result;
 }
 
+#if CUDART_VERSION >= 13000
 cudaError_t CUDARTAPI cudaMemcpyBatchAsync(void* const* to, const void* const* from,
                                            const std::size_t* bytes, std::size_t count,
                                            cudaMemcpyAttributes* attrs, std::size_t* indices,
@@ -50,10 +61,7 @@ cudaError_t CUDARTAPI cudaMemcpyBatchAsync(void* const* to, const void* const* f
     static const auto real = ninfer::test::next_symbol<cudaError_t (*)(
         void* const*, const void* const*, const std::size_t*, std::size_t, cudaMemcpyAttributes*,
         std::size_t*, std::size_t, cudaStream_t)>("cudaMemcpyBatchAsync");
-    if (trace.active && !trace.failed && trace.failure == Failure::IndexCopy && trace.copies == 1) {
-        trace.failed = true;
-        return cudaErrorInvalidValue;
-    }
+    if (fail_index_copy()) return cudaErrorInvalidValue;
     const auto result = real(to, from, bytes, count, attrs, indices, attr_count, stream);
     if (trace.active && result == cudaSuccess) {
         trace.pending = true;
@@ -61,6 +69,8 @@ cudaError_t CUDARTAPI cudaMemcpyBatchAsync(void* const* to, const void* const* f
     }
     return result;
 }
+
+#endif
 
 cudaError_t CUDARTAPI cudaStreamSynchronize(cudaStream_t stream) {
     static const auto real =

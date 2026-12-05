@@ -3,7 +3,7 @@
 #include "ops/dynamic_grouped_conv/operands.h"
 
 namespace ninfer::ops::detail::dynamic_grouped_conv::add {
-enum class Projection { TiledMma, MmaK128, SparkFused, SparkTma };
+enum class Projection { TiledMma, MmaK128, SparkFused, SparkTma, Simt };
 
 struct Plan {
     Projection projection;

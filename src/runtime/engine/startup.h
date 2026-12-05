@@ -1,6 +1,7 @@
 #pragma once
 
 #include "runtime/engine/instance.h"
+#include "core/platform.h"
 #include "runtime/engine/context_cache/context_cost.h"
 #include "models/qwen3_5/runtime_types.h"
 #include "models/qwen4/runtime_types.h"
@@ -16,11 +17,16 @@ namespace ninfer::runtime {
 [[nodiscard]] EngineOptions normalize_engine_options(EngineOptions options);
 
 // Finite architecture dispatch ends at Engine startup; inner execution remains statically typed.
+#if NINFER_TARGET_V100
+using ActiveModel = std::variant<std::unique_ptr<InferenceInstance<models::qwen4::RuntimeTypes>>>;
+#else
 using ActiveModel =
     std::variant<std::unique_ptr<InferenceInstance<models::qwen3_5::RuntimeTypes>>,
                  std::unique_ptr<InferenceInstance<models::qwen4::RuntimeTypes>>,
                  std::unique_ptr<InferenceInstance<models::glm5next::RuntimeTypes>>,
                  std::unique_ptr<InferenceInstance<models::inkling2::RuntimeTypes>>>;
+
+#endif
 
 struct ConstructedModel {
     ActiveModel instance;

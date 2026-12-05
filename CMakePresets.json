@@ -70,6 +70,31 @@
         "NINFER_BUILD_ENGINE": "OFF",
         "NINFER_BUILD_APPS": "OFF"
       }
+    },
+    {
+      "name": "v100-release",
+      "displayName": "V100 Qwen4 product binaries",
+      "inherits": "product",
+      "cacheVariables": {
+        "NINFER_TARGET": "v100"
+      }
+    },
+    {
+      "name": "v100-dev",
+      "displayName": "V100 Qwen4 products and qualification targets",
+      "inherits": "v100-release",
+      "cacheVariables": {
+        "BUILD_TESTING": "ON"
+      }
+    },
+    {
+      "name": "v100-ops",
+      "displayName": "V100 Core and Ops development",
+      "inherits": "v100-dev",
+      "cacheVariables": {
+        "NINFER_BUILD_ENGINE": "OFF",
+        "NINFER_BUILD_APPS": "OFF"
+      }
     }
   ],
   "buildPresets": [
@@ -96,6 +121,29 @@
     {
       "name": "dgx-spark-dev",
       "configurePreset": "dgx-spark-dev"
+    },
+    {
+      "name": "v100-ops",
+      "configurePreset": "v100-ops"
+    },
+    {
+      "name": "v100-release",
+      "configurePreset": "v100-release",
+      "jobs": 2
+    },
+    {
+      "name": "v100-dev",
+      "configurePreset": "v100-dev",
+      "jobs": 2,
+      "targets": [
+        "ninfer",
+        "ninfer-perplexity",
+        "ninfer_qwen4_state_test",
+        "ninfer_qwen4_score_state_real_test",
+        "ninfer_qwen4_reclaim_real_test",
+        "ninfer_ple_disk_table_test",
+        "ninfer_ple_disk_prepare_test"
+      ]
     }
   ],
   "testPresets": [
@@ -123,6 +171,13 @@
     {
       "name": "dgx-spark-dev",
       "configurePreset": "dgx-spark-dev",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "v100-ops",
+      "configurePreset": "v100-ops",
       "output": {
         "outputOnFailure": true
       }

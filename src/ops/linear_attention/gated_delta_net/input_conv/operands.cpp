@@ -2,6 +2,10 @@
 #include "ops/linear_attention/gated_delta_net/input_conv/operands.h"
 #include "ops/common/host/operands.h"
 
+#if NINFER_TARGET_V100
+#    include "ops/linear/v100/projection.h"
+#endif
+
 #include <initializer_list>
 #include <limits>
 #include <stdexcept>
@@ -38,6 +42,11 @@ void validate_rowsplit(const Weight& w) {
 } // namespace
 
 WeightProfile describe_profile(const ProjectionProfile& weights) {
+#if NINFER_TARGET_V100
+    // The materialized Volta path projects directly from the represented parent.
+    if (weights.second) throw std::invalid_argument("V100 GDN input requires a single parent");
+    volta::validate_projection_profile(weights.first.qtype, weights.first.n, weights.first.k);
+#endif
     if (weights.second) {
         const auto& a = weights.first;
         const auto& b = *weights.second;

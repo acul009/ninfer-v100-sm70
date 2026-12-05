@@ -15,7 +15,9 @@ target_sources(ninfer_ops PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/sparse_gqa/${NINFER_TARGET}/launch.cu"
 )
 
-if(NINFER_TARGET STREQUAL "dgx_spark")
+if(NINFER_TARGET STREQUAL "v100")
+  target_sources(ninfer_ops PRIVATE "${CMAKE_CURRENT_LIST_DIR}/indexer/v100/launch.cu")
+elseif(NINFER_TARGET STREQUAL "dgx_spark")
   target_sources(ninfer_ops_non_rdc PRIVATE
     "${CMAKE_CURRENT_LIST_DIR}/indexer/dgx_spark/launch.cu"
     "${CMAKE_CURRENT_LIST_DIR}/sparse_gqa/dgx_spark/grouped.cu"

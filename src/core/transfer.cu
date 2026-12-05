@@ -62,6 +62,25 @@ void check_copy(cudaError_t error) {
     }
 }
 
+// CUDA 12 and 13 expose different batch APIs. Independent copies can also be
+// enqueued individually with the same stream ordering and backing lifetime.
+cudaError_t submit_copies(void* const* destinations, const void* const* sources,
+                          const std::size_t* sizes, std::size_t count, cudaStream_t stream) {
+#if CUDART_VERSION >= 13000
+    cudaMemcpyAttributes attributes{};
+    attributes.srcAccessOrder = cudaMemcpySrcAccessOrderStream;
+    std::size_t first = 0;
+    return cudaMemcpyBatchAsync(destinations, sources, sizes, count, &attributes, &first, 1, stream);
+#else
+    for (std::size_t i = 0; i < count; ++i) {
+        const auto error = cudaMemcpyAsync(destinations[i], sources[i], sizes[i], cudaMemcpyDefault,
+                                           stream);
+        if (error != cudaSuccess) return error;
+    }
+    return cudaSuccess;
+#endif
+}
+
 } // namespace
 
 void copy_bytes_async(MemorySpan destination, ConstMemorySpan source, CudaExecutionView execution) {
@@ -118,7 +137,7 @@ void copy_host_2d_async(MemorySpan destination, std::size_t destination_pitch, C
         throw std::out_of_range("pitched H2D copy exceeds backing");
     }
     CudaDeviceScope scope(execution.device());
-    // Explicit H2D consumes the CPU address; the batch API below consumes CUDA mappings.
+    // Explicit H2D consumes the CPU address; CUDA 13 batch submission consumes CUDA mappings.
     check_copy(cudaMemcpy2DAsync(destination.data, destination_pitch, source.host.data,
                                  source_pitch, width, rows, cudaMemcpyHostToDevice,
                                  execution.stream()));
@@ -183,11 +202,8 @@ void CudaCopyBatch::submit(CudaExecutionView execution) const {
         return;
     }
     CudaDeviceScope scope(device_);
-    cudaMemcpyAttributes attributes{};
-    attributes.srcAccessOrder = cudaMemcpySrcAccessOrderStream;
-    std::size_t first         = 0;
-    CUDA_CHECK(cudaMemcpyBatchAsync(destinations_.data(), sources_.data(), sizes_.data(), count_,
-                                    &attributes, &first, 1, execution.stream()));
+    CUDA_CHECK(submit_copies(destinations_.data(), sources_.data(), sizes_.data(), count_,
+                             execution.stream()));
 }
 
 CudaHostCopyBatch::CudaHostCopyBatch(Device device, std::size_t capacity)
@@ -205,8 +221,12 @@ void CudaHostCopyBatch::append(MemorySpan destination, CudaHostView source) {
     if (!source.host.bytes) { return; }
     if (count_ == capacity()) { throw std::length_error("H2D batch descriptor capacity exceeded"); }
     destinations_[count_] = destination.data;
-    sources_[count_]      = source.device_address;
-    sizes_[count_++]      = source.host.bytes;
+#if CUDART_VERSION >= 13000
+    sources_[count_] = source.device_address;
+#else
+    sources_[count_] = source.host.data;
+#endif
+    sizes_[count_++] = source.host.bytes;
 }
 
 void CudaHostCopyBatch::submit(CudaExecutionView execution) const {
@@ -215,11 +235,8 @@ void CudaHostCopyBatch::submit(CudaExecutionView execution) const {
     }
     if (!count_) { return; }
     CudaDeviceScope scope(device_);
-    cudaMemcpyAttributes attributes{};
-    attributes.srcAccessOrder = cudaMemcpySrcAccessOrderStream;
-    std::size_t first         = 0;
-    check_copy(cudaMemcpyBatchAsync(destinations_.data(), sources_.data(), sizes_.data(), count_,
-                                    &attributes, &first, 1, execution.stream()));
+    check_copy(submit_copies(destinations_.data(), sources_.data(), sizes_.data(), count_,
+                             execution.stream()));
 }
 
 } // namespace ninfer

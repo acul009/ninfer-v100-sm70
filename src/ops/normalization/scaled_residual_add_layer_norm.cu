@@ -275,29 +275,37 @@ bool aligned_pack(const Tensor& x, const Tensor& update, const Tensor& gamma, co
            operand::aligned(gamma.data, 16) && operand::aligned(out.data, 16);
 }
 
+template <int Width, class Gamma>
+void launch_add_width(const Tensor& residual, const Tensor& update, const Tensor& gamma,
+                      Tensor& out, cudaStream_t stream) {
+    constexpr int block = 128;
+    const int row_packs = residual.ne[0] / Width;
+    const auto count    = std::int64_t(row_packs) * residual.ne[1];
+    const int grid      = std::min<std::int64_t>(common::div_up(count, std::int64_t(block)), 32768);
+    const auto kernel   = (row_packs & (row_packs - 1)) == 0
+                              ? scaled_add_kernel<block, Width, Gamma, true>
+                              : scaled_add_kernel<block, Width, Gamma, false>;
+    kernel<<<grid, block, 0, stream>>>(
+        static_cast<const Bf16*>(residual.data), static_cast<const Bf16*>(update.data),
+        static_cast<const Gamma*>(gamma.data), static_cast<Bf16*>(out.data), count, row_packs,
+        common::FastDivisorU31::make(row_packs));
+}
+
 template <class Gamma>
 void launch_add(const Tensor& residual, const Tensor& update, const Tensor& gamma, Tensor& out,
                 cudaStream_t stream) {
-    const auto launch = [&]<int Width> {
-        constexpr int block = 128;
-        const int row_packs = residual.ne[0] / Width;
-        const auto count    = std::int64_t(row_packs) * residual.ne[1];
-        const int grid = std::min<std::int64_t>(common::div_up(count, std::int64_t(block)), 32768);
-        const auto submit = [&]<bool PowerOfTwo> {
-            scaled_add_kernel<block, Width, Gamma, PowerOfTwo><<<grid, block, 0, stream>>>(
-                static_cast<const Bf16*>(residual.data), static_cast<const Bf16*>(update.data),
-                static_cast<const Gamma*>(gamma.data), static_cast<Bf16*>(out.data), count,
-                row_packs, common::FastDivisorU31::make(row_packs));
-        };
-        if ((row_packs & (row_packs - 1)) == 0)
-            submit.template operator()<true>();
-        else
-            submit.template operator()<false>();
-    };
     if (aligned_pack(residual, update, gamma, out))
-        launch.template operator()<8>();
+        launch_add_width<8, Gamma>(residual, update, gamma, out, stream);
     else
-        launch.template operator()<1>();
+        launch_add_width<1, Gamma>(residual, update, gamma, out, stream);
+}
+
+template <int Block, int Width, int Items, class Gamma>
+void launch_norm_tile(const Bf16* r, const Bf16* u, const Gamma* g, const Bf16* w, const Bf16* b,
+                      Bf16* ro, Bf16* y, int d, int rows, float inverse_d, float eps,
+                      cudaStream_t stream) {
+    scaled_add_norm_tile<Block, Width, Items>
+        <<<rows, Block, 0, stream>>>(r, u, g, w, b, ro, y, d, inverse_d, eps);
 }
 
 template <class Gamma>
@@ -313,39 +321,35 @@ void launch_norm(const Tensor& residual, const Tensor& update, const Tensor& gam
     auto* ro              = static_cast<Bf16*>(out.data);
     auto* y               = static_cast<Bf16*>(norm.data);
     const float inverse_d = 1.f / static_cast<float>(d);
-    const auto launch     = [&]<int Block, int Width, int Items> {
-        scaled_add_norm_tile<Block, Width, Items>
-            <<<m, Block, 0, stream>>>(r, u, g, w, b, ro, y, d, inverse_d, eps);
-    };
     if (d > 4096) {
         scaled_add_norm_large<256><<<m, 256, 0, stream>>>(r, u, g, w, b, ro, y, d, inverse_d, eps);
     } else if (aligned_pack(residual, update, gamma, out) && operand::aligned(w, 16) &&
                operand::aligned(b, 16) && operand::aligned(y, 16)) {
         if (d <= 256)
-            launch.template operator()<32, 8, 1>();
+            launch_norm_tile<32, 8, 1>(r, u, g, w, b, ro, y, d, m, inverse_d, eps, stream);
         else if (d <= 512)
-            launch.template operator()<64, 8, 1>();
+            launch_norm_tile<64, 8, 1>(r, u, g, w, b, ro, y, d, m, inverse_d, eps, stream);
         else if (d <= 1024)
-            launch.template operator()<128, 8, 1>();
+            launch_norm_tile<128, 8, 1>(r, u, g, w, b, ro, y, d, m, inverse_d, eps, stream);
         else if (d <= 2048)
-            launch.template operator()<128, 8, 2>();
+            launch_norm_tile<128, 8, 2>(r, u, g, w, b, ro, y, d, m, inverse_d, eps, stream);
         else if (d <= 3072)
-            launch.template operator()<128, 8, 3>();
+            launch_norm_tile<128, 8, 3>(r, u, g, w, b, ro, y, d, m, inverse_d, eps, stream);
         else
-            launch.template operator()<128, 8, 4>();
+            launch_norm_tile<128, 8, 4>(r, u, g, w, b, ro, y, d, m, inverse_d, eps, stream);
     } else {
         if (d <= 32)
-            launch.template operator()<32, 1, 1>();
+            launch_norm_tile<32, 1, 1>(r, u, g, w, b, ro, y, d, m, inverse_d, eps, stream);
         else if (d <= 128)
-            launch.template operator()<128, 1, 1>();
+            launch_norm_tile<128, 1, 1>(r, u, g, w, b, ro, y, d, m, inverse_d, eps, stream);
         else if (d <= 512)
-            launch.template operator()<128, 1, 4>();
+            launch_norm_tile<128, 1, 4>(r, u, g, w, b, ro, y, d, m, inverse_d, eps, stream);
         else if (d <= 1024)
-            launch.template operator()<128, 1, 8>();
+            launch_norm_tile<128, 1, 8>(r, u, g, w, b, ro, y, d, m, inverse_d, eps, stream);
         else if (d <= 2048)
-            launch.template operator()<128, 1, 16>();
+            launch_norm_tile<128, 1, 16>(r, u, g, w, b, ro, y, d, m, inverse_d, eps, stream);
         else
-            launch.template operator()<128, 1, 32>();
+            launch_norm_tile<128, 1, 32>(r, u, g, w, b, ro, y, d, m, inverse_d, eps, stream);
     }
 }
 

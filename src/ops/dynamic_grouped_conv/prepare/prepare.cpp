@@ -12,6 +12,10 @@ constexpr int kFusedColumns = 256;
 Plan select_plan(PrepareGeometry geometry, int width, int batch) {
     const int columns        = width * batch;
     const auto inverse_bytes = std::size_t(columns) * sizeof(float);
+#if NINFER_TARGET_V100
+    const auto bytes = std::size_t(geometry.coefficient_rows()) * columns * sizeof(float);
+    return {{4, 1, 1}, width <= 8 ? 8 : 16, bytes + inverse_bytes, bytes, false};
+#else
 #if NINFER_TARGET_SPARK
     if (geometry.hidden == 4096 || geometry.hidden == 2048) {
         const auto bytes = std::size_t(geometry.hidden) * columns * sizeof(std::uint16_t);
@@ -30,6 +34,7 @@ Plan select_plan(PrepareGeometry geometry, int width, int batch) {
     const auto bytes =
         std::size_t(geometry.coefficient_rows()) * columns * projection.splits * sizeof(float);
     return {projection, width <= 8 ? 8 : 16, bytes + inverse_bytes, bytes, false};
+#endif
 }
 } // namespace
 } // namespace ninfer::ops::detail::dynamic_grouped_conv::prepare
@@ -73,6 +78,7 @@ void rmsnorm_dynamic_grouped_conv_prepare(const Tensor& residual, const Tensor& 
     Tensor inverse(storage.subspan(plan.inverse_offset), DType::FP32,
                    {residual.ne[1], residual.ne[2]});
     const dc::prepare::NormSource source{residual, norm_weight, inverse};
+#if !NINFER_TARGET_V100
     if (plan.fused) {
         Tensor normalized(storage.subspan(0, plan.inverse_offset), DType::BF16,
                           {geometry.hidden, residual.ne[1], residual.ne[2]});
@@ -81,6 +87,7 @@ void rmsnorm_dynamic_grouped_conv_prepare(const Tensor& residual, const Tensor& 
                                   finish_delta, stream);
         return;
     }
+#endif
     auto* partials = static_cast<float*>(storage.data);
     rmsnorm(residual, norm_weight, epsilon, false, prepared, inverse, execution);
     dc::prepare::launch(plan, source, base_kernel, projection, partials, prepared, finish_delta,

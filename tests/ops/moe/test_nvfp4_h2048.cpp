@@ -1,3 +1,4 @@
+#include "core/platform.h"
 #include "core/buffer.h"
 #include "core/platform.h"
 #include "ninfer/ops/moe.h"
@@ -646,3 +647,11 @@ void add_nvfp4_h2048_cases(OpSuite& suite) {
     });
 }
 } // namespace ninfer::test
+
+#if NINFER_TARGET_V100
+int main(int argc, char** argv) {
+    ninfer::test::OpSuite suite;
+    ninfer::test::add_nvfp4_h2048_cases(suite);
+    return suite.main(argc, argv);
+}
+#endif

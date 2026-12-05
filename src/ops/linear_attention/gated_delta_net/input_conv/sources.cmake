@@ -1,20 +1,27 @@
 target_sources(ninfer_ops PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/execute.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/input_conv.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/control.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/operands.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/plan.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/projected_conv.cu"
+)
+
+if(NINFER_TARGET STREQUAL "v100")
+  return()
+endif()
+
+target_sources(ninfer_ops PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/fp8/convolution.cu"
   "${CMAKE_CURRENT_LIST_DIR}/fp8/projection_a16.cu"
   "${CMAKE_CURRENT_LIST_DIR}/fp8/projection_a8.cu"
   "${CMAKE_CURRENT_LIST_DIR}/fp8/projection_decode.cu"
-  "${CMAKE_CURRENT_LIST_DIR}/input_conv.cpp"
-  "${CMAKE_CURRENT_LIST_DIR}/control.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/nvfp4/convolution_decode.cu"
   "${CMAKE_CURRENT_LIST_DIR}/nvfp4/convolution_window.cu"
   "${CMAKE_CURRENT_LIST_DIR}/nvfp4/projection_a16.cu"
   "${CMAKE_CURRENT_LIST_DIR}/nvfp4/projection_a4.cu"
   "${CMAKE_CURRENT_LIST_DIR}/nvfp4/projection_decode.cu"
   "${CMAKE_CURRENT_LIST_DIR}/nvfp4/projection_window.cu"
-  "${CMAKE_CURRENT_LIST_DIR}/operands.cpp"
-  "${CMAKE_CURRENT_LIST_DIR}/plan.cpp"
-  "${CMAKE_CURRENT_LIST_DIR}/projected_conv.cu"
   "${CMAKE_CURRENT_LIST_DIR}/q4_q5/convolution.cu"
   "${CMAKE_CURRENT_LIST_DIR}/q4_q5/projection.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/q4_q5/projection_independent.cu"

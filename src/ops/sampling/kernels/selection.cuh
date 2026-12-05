@@ -84,11 +84,11 @@ struct ThresholdSelection {
             if constexpr (sizeof(Key) == 8)
                 maximum = block_reduce_max_key(maximum, storage.sort.warp_maxima);
             else {
-                maximum = __reduce_max_sync(0xffffffffU, maximum);
+                maximum = warp_max_key(maximum);
                 if ((tid & 31) == 0) storage.sort.warp_maxima[tid / 32] = maximum;
                 __syncthreads();
                 maximum = tid < Threads / 32 ? storage.sort.warp_maxima[tid] : 0;
-                if (tid < 32) maximum = __reduce_max_sync(0xffffffffU, maximum);
+                if (tid < 32) maximum = warp_max_key(maximum);
             }
             if (tid == 0) output[0] = maximum;
             return;

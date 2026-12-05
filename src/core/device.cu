@@ -1,5 +1,9 @@
 #include "core/device.h"
 
+#if CUDART_VERSION < 13000
+#    include <cuda.h>
+#endif
+
 #include <cstdio>
 #include <cstdlib>
 #include <stdexcept>
@@ -174,11 +178,26 @@ CudaExecutionView DeviceContext::execution_view(cudaStream_t borrowed_stream) co
     if (capture_error != cudaSuccess) {
         throw std::runtime_error(cuda_error_message("cudaStreamIsCapturing failed", capture_error));
     }
-    int ordinal      = -1;
+    int ordinal = -1;
+#if CUDART_VERSION < 13000
+    const auto check_driver = [](CUresult result, const char* operation) {
+        if (result == CUDA_SUCCESS) return;
+        const char* reason = nullptr;
+        cuGetErrorString(result, &reason);
+        throw std::runtime_error(std::string(operation) + ": " + (reason ? reason : "CUDA error"));
+    };
+    CUcontext context = nullptr;
+    check_driver(cuStreamGetCtx(borrowed_stream, &context), "cuStreamGetCtx");
+    check_driver(cuCtxPushCurrent(context), "cuCtxPushCurrent");
+    const auto query = cuCtxGetDevice(&ordinal);
+    check_driver(cuCtxPopCurrent(&context), "cuCtxPopCurrent");
+    check_driver(query, "cuCtxGetDevice");
+#else
     const auto error = cudaStreamGetDevice(borrowed_stream, &ordinal);
     if (error != cudaSuccess) {
         throw std::runtime_error(cuda_error_message("cudaStreamGetDevice failed", error));
     }
+#endif
     if (ordinal != device_.index()) {
         throw std::invalid_argument("stream belongs to another device");
     }

@@ -195,40 +195,52 @@ __launch_bounds__(Block) __global__
     }
 }
 
+template <int Block, int Items, int FixedTaps, int Width, class Alpha>
+void launch_tile(const Bf16* inputs, const Alpha* alphas, const Bf16* weight, Bf16* out, int d,
+                 int taps, int rows, float inverse_d, float eps, cudaStream_t stream) {
+    weighted_rmsnorm_tile<Block, Items, FixedTaps, Alpha, Width>
+        <<<rows, Block, 0, stream>>>(inputs, alphas, weight, out, d / Width, taps, inverse_d, eps);
+}
+
 template <int Block, int Items, class Alpha>
 void launch_vector(const Bf16* inputs, const Alpha* alphas, const Bf16* weight, Bf16* out, int d,
                    int taps, int m, float inverse_d, float eps, cudaStream_t stream) {
-    const auto launch = [&]<int FixedTaps> {
-        weighted_rmsnorm_tile<Block, Items, FixedTaps>
-            <<<m, Block, 0, stream>>>(inputs, alphas, weight, out, d / 8, taps, inverse_d, eps);
-    };
     switch (taps) {
     case 1:
-        launch.template operator()<1>();
+        launch_tile<Block, Items, 1, 8>(inputs, alphas, weight, out, d, taps, m, inverse_d, eps,
+                                        stream);
         break;
     case 2:
-        launch.template operator()<2>();
+        launch_tile<Block, Items, 2, 8>(inputs, alphas, weight, out, d, taps, m, inverse_d, eps,
+                                        stream);
         break;
     case 3:
-        launch.template operator()<3>();
+        launch_tile<Block, Items, 3, 8>(inputs, alphas, weight, out, d, taps, m, inverse_d, eps,
+                                        stream);
         break;
     case 4:
-        launch.template operator()<4>();
+        launch_tile<Block, Items, 4, 8>(inputs, alphas, weight, out, d, taps, m, inverse_d, eps,
+                                        stream);
         break;
     case 5:
-        launch.template operator()<5>();
+        launch_tile<Block, Items, 5, 8>(inputs, alphas, weight, out, d, taps, m, inverse_d, eps,
+                                        stream);
         break;
     case 6:
-        launch.template operator()<6>();
+        launch_tile<Block, Items, 6, 8>(inputs, alphas, weight, out, d, taps, m, inverse_d, eps,
+                                        stream);
         break;
     case 7:
-        launch.template operator()<7>();
+        launch_tile<Block, Items, 7, 8>(inputs, alphas, weight, out, d, taps, m, inverse_d, eps,
+                                        stream);
         break;
     case 8:
-        launch.template operator()<8>();
+        launch_tile<Block, Items, 8, 8>(inputs, alphas, weight, out, d, taps, m, inverse_d, eps,
+                                        stream);
         break;
     default:
-        launch.template operator()<0>();
+        launch_tile<Block, Items, 0, 8>(inputs, alphas, weight, out, d, taps, m, inverse_d, eps,
+                                        stream);
         break;
     }
 }
@@ -256,22 +268,18 @@ void dispatch(const Tensor& inputs, const Tensor& alphas, const Tensor& weight, 
             // A wider CTA keeps one pack per lane across rows spanning 257–512 packs.
             launch_vector<512, 1>(x, a, w, y, d, taps, m, inverse_d, eps, stream);
     } else if (d <= 4096) {
-        const auto launch = [&]<int Block, int Items> {
-            weighted_rmsnorm_tile<Block, Items, 0, Alpha, 1>
-                <<<m, Block, 0, stream>>>(x, a, w, y, d, taps, inverse_d, eps);
-        };
         if (d <= 32)
-            launch.template operator()<32, 1>();
+            launch_tile<32, 1, 0, 1>(x, a, w, y, d, taps, m, inverse_d, eps, stream);
         else if (d <= 128)
-            launch.template operator()<128, 1>();
+            launch_tile<128, 1, 0, 1>(x, a, w, y, d, taps, m, inverse_d, eps, stream);
         else if (d <= 512)
-            launch.template operator()<128, 4>();
+            launch_tile<128, 4, 0, 1>(x, a, w, y, d, taps, m, inverse_d, eps, stream);
         else if (d <= 1024)
-            launch.template operator()<128, 8>();
+            launch_tile<128, 8, 0, 1>(x, a, w, y, d, taps, m, inverse_d, eps, stream);
         else if (d <= 2048)
-            launch.template operator()<128, 16>();
+            launch_tile<128, 16, 0, 1>(x, a, w, y, d, taps, m, inverse_d, eps, stream);
         else
-            launch.template operator()<128, 32>();
+            launch_tile<128, 32, 0, 1>(x, a, w, y, d, taps, m, inverse_d, eps, stream);
     } else {
         constexpr int block = 128;
         weighted_rmsnorm_scalar<block>

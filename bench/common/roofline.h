@@ -46,6 +46,10 @@ inline constexpr Roofline kRoofline{
     .mxfp8_f32_tflops = 249.52,
     .nvfp4_f32_tflops = 499.02,
 };
+#elif NINFER_TARGET_V100
+// The SM70 target covers multiple boards with different HBM bandwidths.
+inline constexpr Roofline kRoofline{
+    .target = "v100", .memory_gbs = std::numeric_limits<double>::quiet_NaN()};
 #endif
 
 // Console uses "-"; CSV callers pass "" so absent references stay empty fields.

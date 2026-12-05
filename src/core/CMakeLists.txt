@@ -44,3 +44,7 @@ ninfer_internal_includes(ninfer_core)
 ninfer_cuda_library(ninfer_core)
 target_link_libraries(ninfer_core PUBLIC ninfer_cpu CUDA::cudart CUDA::nvtx3 Threads::Threads)
 target_link_libraries(ninfer_core PRIVATE PkgConfig::URING)
+
+if(CUDAToolkit_VERSION VERSION_LESS 13)
+  target_link_libraries(ninfer_core PRIVATE CUDA::cuda_driver)
+endif()

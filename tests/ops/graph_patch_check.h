@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/decode_graph.h"
+#include "core/cuda_graph_api.h"
 #include "core/device.h"
 
 #include <array>
@@ -73,7 +74,7 @@ private:
                 CUDA_CHECK(cudaGraphKernelNodeGetParams(node, &params.emplace_back()));
 
                 count = next.size();
-                CUDA_CHECK(cudaGraphNodeGetDependentNodes(node, next.data(), nullptr, &count));
+                CUDA_CHECK(cuda_graph_api::get_dependent_nodes(node, next.data(), nullptr, &count));
             }
             if (count != 0 || nodes.size() != node_count) {
                 throw std::invalid_argument("kernel sequence must be a single dependency chain");
@@ -97,12 +98,24 @@ inline bool same_kernel_launches(const CapturedKernelSequence& first,
         if (a.func != b.func || !equal_dimensions(a.gridDim, b.gridDim) ||
             !equal_dimensions(a.blockDim, b.blockDim) || a.sharedMemBytes != b.sharedMemBytes)
             return false;
+#if CUDART_VERSION >= 13000
         std::size_t count = 0;
         CUDA_CHECK(cudaFuncGetParamCount(a.func, &count));
-        if (count && (!a.kernelParams || !b.kernelParams)) return false;
         for (std::size_t arg = 0; arg < count; ++arg) {
+#else
+        for (std::size_t arg = 0;; ++arg) {
+#endif
             std::size_t offset = 0, bytes = 0;
-            CUDA_CHECK(cudaFuncGetParamInfo(a.func, arg, &offset, &bytes));
+            const auto result = cudaFuncGetParamInfo(a.func, arg, &offset, &bytes);
+#if CUDART_VERSION < 13000
+            // CUDA 12 reports the end of the function's parameter list via invalid value.
+            if (result == cudaErrorInvalidValue) {
+                (void)cudaGetLastError();
+                break;
+            }
+#endif
+            CUDA_CHECK(result);
+            if (!a.kernelParams || !b.kernelParams) return false;
             if (std::memcmp(a.kernelParams[arg], b.kernelParams[arg], bytes) != 0) return false;
         }
     }

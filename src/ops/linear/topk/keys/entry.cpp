@@ -28,6 +28,8 @@ void validate(const Tensor& hidden, const Weight& head, int begin, int domain, L
         detail::validate_projection_operands(hidden, head, {}, nullptr, execution, op);
         if (head.qtype == QType::MXFP8)
             (void)common::validate_mxfp8_weight(head, op);
+        else if (head.qtype == QType::FP8_E4M3FN_ROW_BF16)
+            (void)common::validate_fp8_weight(head, op);
         else if (head.ndim != 2 || head.shape[0] != head.n || head.shape[1] != head.k ||
                  head.padded_shape[0] != head.n || head.padded_shape[1] != head.k ||
                  head.layout != QuantLayout::RowSplit || head.scale_dtype != DType::FP16 ||
@@ -44,6 +46,7 @@ std::array<common::operand::Range, 4> live_ranges(const Tensor& x, const Weight&
                        (w.qtype == QType::Q4_G64_FP16 ? 2 : 1);
     const auto scales = w.qtype == QType::BF16
                             ? 0
+                            : w.qtype == QType::FP8_E4M3FN_ROW_BF16 ? std::size_t(w.n) * 2
                             : std::size_t(w.n) * (w.k / (w.qtype == QType::MXFP8 ? 32 : 64)) *
                                   (w.qtype == QType::MXFP8 ? 1 : 2);
     return {common::operand::range(x, op), common::operand::range(keys, op),

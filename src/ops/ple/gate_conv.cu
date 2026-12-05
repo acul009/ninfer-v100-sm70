@@ -13,7 +13,7 @@ bool compact_gate(int features) { return NINFER_TARGET_SPARK && features == kFea
 bool cluster_window(int features, int tokens, int batch) {
     const auto columns = std::int64_t(tokens) * batch;
     if (compact_gate(features)) return tokens <= 8 && columns <= 32;
-    return columns <= 8;
+    return !NINFER_TARGET_V100 && columns <= 8;
 }
 
 struct GateConvWorkspace {
@@ -37,6 +37,7 @@ GateConvWorkspace gate_conv_workspace(Arena& arena, int h, int t, int b, bool up
     return work;
 }
 
+#if !NINFER_TARGET_V100
 struct FusedArguments {
     GateArguments gate;
     const __nv_bfloat16 *kernel, *history, *weight;
@@ -217,6 +218,7 @@ void launch_fused(const FusedArguments& a, bool wide, cudaStream_t stream) {
     if (a.gate.tokens <= 4) return launch.template operator()<4>();
     launch.template operator()<8>();
 }
+#endif
 } // namespace
 } // namespace ninfer::ops::detail::ple
 
@@ -274,6 +276,7 @@ void ple_gate_conv_add(const PleProjectionView& projected, const Tensor& residua
                               batch.valid_columns, state->after, state->live_rows, execution);
         return;
     }
+#if !NINFER_TARGET_V100
     const FusedArguments args{
         gate_arguments(projected, residual, parameters, batch, records, nullptr),
         static_cast<const __nv_bfloat16*>(kernel.data),
@@ -300,5 +303,6 @@ void ple_gate_conv_add(const PleProjectionView& projected, const Tensor& residua
         launch_fused<kFeatures128>(args, wide, execution.stream());
     else
         launch_fused<kFeatures160>(args, wide, execution.stream());
+#endif
 }
 } // namespace ninfer::ops

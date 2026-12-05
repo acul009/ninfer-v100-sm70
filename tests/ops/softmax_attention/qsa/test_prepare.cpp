@@ -1046,6 +1046,16 @@ int scale_edges(DeviceContext& device, KvCacheStorage storage, bool kv_only = fa
 
 int main(int argc, char** argv) {
     OpSuite suite;
+#if NINFER_TARGET_V100
+    for (const auto [qh, kh] : {std::pair{16, 2}, std::pair{24, 4}}) {
+        suite.add("prepare/bf16/qwen4/h" + std::to_string(qh) + "_" + std::to_string(kh),
+                  [=] {
+                      return run(cuda_environment().context, 8, 2, 3, 0, 1, 0,
+                                 KvCacheStorage::BFloat16, kh, false, true, qh);
+                  },
+                  {{"format", "bf16"}, {"suite", "qwen4"}});
+    }
+#endif
     for (auto storage : {KvCacheStorage::BFloat16, KvCacheStorage::Int8Group64,
                          KvCacheStorage::Fp8E4m3fnGroup128Ue8m0, KvCacheStorage::Nvfp4Group16,
                          KvCacheStorage::Fp8KeyNvfp4Value}) {

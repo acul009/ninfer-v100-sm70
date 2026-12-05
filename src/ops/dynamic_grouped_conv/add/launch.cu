@@ -3,10 +3,14 @@
 #include "ops/dynamic_grouped_conv/add/finish.cuh"
 #include "core/platform.h"
 #include "core/device.h"
+#if NINFER_TARGET_V100
+#include "ops/linear/v100/q8_dot.cuh"
+#else
 #include "ops/linear/kernels/q8/q8_schedule.cuh"
 #include "ops/linear/kernels/q8/q8_launch.h"
 #include "ops/linear/common/output.cuh"
 #include "ops/linear/kernels/q8/q8_sliced_k_launch.cuh"
+#endif
 #include <cuda_bf16.h>
 #include <array>
 #include <stdexcept>
@@ -15,6 +19,15 @@
 namespace ninfer::ops::detail::dynamic_grouped_conv::add {
 namespace {
 
+#if NINFER_TARGET_V100
+__global__ void project_simt(const __nv_bfloat16* input, const std::int8_t* codes,
+                             const __half* scales, int rows, int columns, __nv_bfloat16* out) {
+    const int row = blockIdx.y * 8 + threadIdx.x / 32;
+    const auto token = std::int64_t(blockIdx.x);
+    const float value = volta::q8_g32_dot(input + token * columns, codes, scales, row, columns);
+    if (threadIdx.x % 32 == 0) out[token * rows + row] = __float2bfloat16_rn(value);
+}
+#else
 template <int InputRows, int TileColumns>
 constexpr auto select_tiled_schedule() {
     constexpr int Warps =
@@ -64,6 +77,8 @@ Q8Launch select_tiled_projection(int input_rows, int tile_index) {
     throw std::logic_error("linear dynamic grouped conv add: missing tiled projection");
 }
 
+#endif
+
 template <int Hidden>
 __global__ void finish_kernel(const __nv_bfloat16* projected, const __nv_bfloat16* base,
                               const __nv_bfloat16* delta, __nv_bfloat16* residual, int width,
@@ -96,12 +111,20 @@ void launch(Plan plan, const Tensor& x, const Weight& weight, const Tensor& base
             const Tensor& delta, Tensor& residual, Tensor& projected, cudaStream_t stream) {
     const int tokens  = x.ne[1] * x.ne[2];
     const int hidden  = residual.ne[0];
+#if NINFER_TARGET_V100
+    project_simt<<<dim3(tokens, hidden / 8), 256, 0, stream>>>(
+        static_cast<const __nv_bfloat16*>(x.data), static_cast<const std::int8_t*>(weight.qdata),
+        static_cast<const __half*>(weight.scales), hidden, weight.k,
+        static_cast<__nv_bfloat16*>(projected.data));
+    CUDA_CHECK(cudaGetLastError());
+#else
     const Tensor flat = x.view({x.ne[0], tokens});
     Tensor result     = projected.view({hidden, tokens});
     if (plan.projection == Projection::TiledMma)
         select_tiled_projection(x.ne[0], plan.tile_index)(flat, weight, result, stream);
     else
         launch_q8_a16_mma_r64x32_t64_k128_a1(flat, weight, result, stream);
+#endif
     if (hidden == 2048)
         launch_finish<2048>(projected, base, delta, residual, x.ne[1], tokens, stream);
     else

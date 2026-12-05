@@ -179,6 +179,16 @@ int snapshot_capacity_contract() {
         capacity_weight(QType::Q8_G32_FP16, 12288, 2048)};
 
     int failures = 0;
+#if NINFER_TARGET_V100
+    for (const ops::ProjectionWeights& unsupported :
+         {ops::ProjectionWeights(q4_q5_capacity_weights), ops::ProjectionWeights(q8_capacity_weights),
+          ops::ProjectionWeights(ops::SingleProjectionWeight{capacity_weight(QType::NVFP4, 16384, 5120)})}) {
+        try {
+            (void)ops::gdn_input_proj_conv_snapshot_workspace_capacity_bytes(unsupported, 1, 1, 1);
+            ++failures;
+        } catch (const std::invalid_argument&) {}
+    }
+#else
     const std::size_t q4_interval =
         ops::gdn_input_proj_conv_snapshot_workspace_capacity_bytes(q4_q5_capacity_weights, 1, 1, 6);
     const std::size_t q4_witness =
@@ -274,6 +284,7 @@ int snapshot_capacity_contract() {
         std::cerr << "NVFP4 snapshot interval did not preserve its A16/A4 route boundary\n";
         ++failures;
     }
+#endif
     const auto fp8_snapshot_capacity = [](ops::LinearPolicy policy, std::int32_t batch,
                                           std::int32_t min_width, std::int32_t max_width) {
         return ops::gdn_input_proj_conv_snapshot_workspace_capacity_bytes(

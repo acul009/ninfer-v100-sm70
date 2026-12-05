@@ -62,6 +62,7 @@ void validate_kv(const detail::qsa::ViewValidation& v, const QsaKvProjectionView
     }
 
     const auto& main = cache.main;
+    v.require(detail::qsa::supports_qsa_cache(main.storage), "cache storage");
     v.require(main.head_dim == 256 && main.num_kv_heads == kv_heads, "cache geometry");
     const auto layout        = paged_kv_storage_layout(main.storage, 256);
     const auto vector_planes = [&](const PagedPlaneView& data, const PagedPlaneView& scale,

@@ -6,10 +6,32 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cmath>
 #include <cstdint>
 #include <limits>
 #include <stdexcept>
 #include <string>
+
+namespace ninfer::ops::detail {
+
+ContextKVMaterializeSchedule
+context_kv_materialize_schedule(const ContextKVMaterializeProfile& profile) {
+    using namespace context_kv;
+    if (profile.head_dim == kHeadDim && profile.capacity == kCapacity && profile.epsilon > 0 &&
+        std::isfinite(profile.epsilon) && profile.theta > 0 && std::isfinite(profile.theta)) {
+        if (profile.weight_type == QType::Q8_G32_FP16) {
+            if ((profile.hidden_size == 5120 && profile.kv_heads == 8) ||
+                (profile.hidden_size == 2048 && profile.kv_heads == 2))
+                return q8_context_kv_materialize_schedule(profile.hidden_size);
+        }
+        if (profile.weight_type == QType::BF16 && profile.hidden_size == 4096 &&
+            profile.kv_heads == 4)
+            return bf16_context_kv_materialize_schedule();
+    }
+    throw std::invalid_argument("context_kv_materialize: unsupported mathematical profile");
+}
+
+} // namespace ninfer::ops::detail
 
 namespace ninfer::ops {
 namespace {

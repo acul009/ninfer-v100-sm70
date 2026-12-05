@@ -87,6 +87,7 @@ ConstructedModel construct_model(EngineOptions& options) {
     artifact::Reader reader(options.artifact_path);
     inspect.complete();
     switch (models::resolve_architecture(reader.directory())) {
+#if !NINFER_TARGET_V100
     case models::Architecture::Glm5Next: {
 #if NINFER_ENABLE_DISTRIBUTED
         if (options.deployment && options.deployment->ranks.size() > 1) {
@@ -105,6 +106,7 @@ ConstructedModel construct_model(EngineOptions& options) {
             detail::build_prepared_local_model<models::inkling2::Startup>(reader, options, start);
         return {std::move(built.instance), std::move(built.load), std::move(built.context_cost)};
     }
+#endif
     case models::Architecture::Qwen4: {
 #if NINFER_ENABLE_DISTRIBUTED
         if (options.deployment && options.deployment->ranks.size() > 1) {
@@ -119,11 +121,15 @@ ConstructedModel construct_model(EngineOptions& options) {
         auto built = detail::build_local_model<models::qwen4::Startup>(reader, options, start);
         return {std::move(built.instance), std::move(built.load), std::move(built.context_cost)};
     }
+#if NINFER_TARGET_V100
+    default: throw std::invalid_argument("V100 Engine supports the Qwen4 architecture");
+#else
     case models::Architecture::Qwen3_5:
     case models::Architecture::Qwen3_5Moe: {
         auto built = detail::build_local_model<models::qwen3_5::Startup>(reader, options, start);
         return {std::move(built.instance), std::move(built.load), std::move(built.context_cost)};
     }
+#endif
     }
     throw std::logic_error("architecture has no Engine construction route");
 }

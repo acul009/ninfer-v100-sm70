@@ -7,6 +7,7 @@
 
 #include "core/decode_graph.h"
 #include "core/device.h"
+#include "core/platform.h"
 #include "ops/graph_patch_check.h"
 #include "ops/op_tester.h"
 #include "ops/softmax_attention/oracle.h"
@@ -331,9 +332,11 @@ int run_case(Cache& cache, int width, int batch, int base_context, ContextBucket
             output_offsets.v.records.byte_offsets = Tensor(to.data, to.device, DType::I64, {batch});
             reject("output/cache-offset alias",
                    [&] { invoke(tk, tp, Scale, output_offsets, workspace, to); });
-            Tensor scratch_output(scratch.span(), to.dtype, {D, Hq, width, batch});
-            reject("output/workspace alias",
-                   [&] { invoke(tk, tp, Scale, context, workspace, scratch_output); });
+            if (capacity >= to.bytes()) {
+                Tensor scratch_output(scratch.span(), to.dtype, {D, Hq, width, batch});
+                reject("output/workspace alias",
+                       [&] { invoke(tk, tp, Scale, context, workspace, scratch_output); });
+            }
             if (workspace.used() != 0) {
                 std::cerr << "causal SWA validation did not restore the arena cursor\n";
                 ++failures;
@@ -351,12 +354,13 @@ int run_case(Cache& cache, int width, int batch, int base_context, ContextBucket
         };
         const auto first  = profile(ContextBucket::K2);
         const auto second = profile(ContextBucket::K8);
-        failures += (first == second) != (cache.window <= 2048);
+        const bool single_profile = NINFER_TARGET_V100 || cache.window <= 2048;
+        failures += (first == second) != single_profile;
         for (const auto bucket : ops::kAllContextBuckets) {
             const std::size_t index = captures.size();
             captures.emplace_back(execution, [&](auto cuda) { launch(bucket, cuda); });
-            const std::size_t representative = cache.window <= 2048 || index == 0 ? 0 : 1;
-            if (captures.back().params().size() != 2 ||
+            const std::size_t representative = single_profile || index == 0 ? 0 : 1;
+            if (captures.back().params().size() != (NINFER_TARGET_V100 ? 1 : 2) ||
                 profile(bucket) != (representative == 0 ? first : second) ||
                 !same_kernel_launches(captures[representative], captures.back())) {
                 std::cerr << "SWA window=" << cache.window

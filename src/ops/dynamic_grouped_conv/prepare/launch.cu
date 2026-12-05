@@ -1,20 +1,28 @@
 #include "ops/common/host/launch.h"
 #include "ops/dynamic_grouped_conv/prepare/launch.h"
 #include "core/device.h"
+#include "core/platform.h"
+#include "ops/common/cuda/reduce.cuh"
+#if NINFER_TARGET_V100
+#include "ops/linear/v100/dot.cuh"
+#else
 #include "ops/common/cuda/memory.cuh"
 #include "ops/common/cuda/pipeline.cuh"
 #include "ops/common/cuda/mma.cuh"
 
+#endif
 #include <cuda_bf16.h>
 #include <stdexcept>
 
 namespace ninfer::ops::detail::dynamic_grouped_conv::prepare {
 namespace {
-constexpr int kBlockK = 64, kStages = 2;
 template <int Hidden>
 constexpr int Groups = PrepareGeometry{Hidden}.groups();
 template <int Hidden>
 constexpr int CoefficientRows = PrepareGeometry{Hidden}.coefficient_rows();
+
+#if !NINFER_TARGET_V100
+constexpr int kBlockK = 64, kStages = 2;
 
 template <int Rows, int Columns>
 struct Tile {
@@ -125,6 +133,8 @@ void launch_partial(const Tensor& input, const Weight& weight, float* partial,
     CUDA_CHECK(cudaGetLastError());
 }
 
+#endif
+
 template <int Hidden, int Capacity>
 __launch_bounds__(Capacity * 16, 4) __global__
     void reduce_kernel(const __nv_bfloat16* residual, const __nv_bfloat16* gain,
@@ -186,6 +196,27 @@ void launch_reduce(Projection projection, const NormSource& source, const Tensor
     CUDA_CHECK(cudaGetLastError());
 }
 
+#if NINFER_TARGET_V100
+// Each warp produces one coefficient from the represented BF16 weights and normalized input.
+template <int Hidden>
+__global__ void project_simt(const __nv_bfloat16* input, const __nv_bfloat16* weight,
+                             float* partial) {
+    constexpr int rows = CoefficientRows<Hidden>;
+    const int row = blockIdx.y * 4 + threadIdx.x / 32;
+    const auto column = std::int64_t(blockIdx.x);
+    const float sum = volta::dot<false>(input + column * Hidden, weight, nullptr, row, Hidden);
+    if (threadIdx.x % 32 == 0) partial[column * rows + row] = sum;
+}
+
+template <int Hidden>
+void launch_projection(Projection, const Tensor& input, const Weight& weight, float* partial,
+                       cudaStream_t stream) {
+    project_simt<Hidden><<<dim3(input.ne[1] * input.ne[2], CoefficientRows<Hidden> / 4),
+                           128, 0, stream>>>(static_cast<const __nv_bfloat16*>(input.data),
+                                            static_cast<const __nv_bfloat16*>(weight.qdata), partial);
+    CUDA_CHECK(cudaGetLastError());
+}
+#else
 template <int Hidden>
 void launch_projection(Projection projection, const Tensor& input, const Weight& weight,
                        float* partial, cudaStream_t stream) {
@@ -209,6 +240,7 @@ void launch_projection(Projection projection, const Tensor& input, const Weight&
     }
     throw std::logic_error("dynamic grouped conv prepare: invalid production tile");
 }
+#endif
 } // namespace
 
 template <int Hidden>

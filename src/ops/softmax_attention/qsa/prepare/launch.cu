@@ -121,52 +121,57 @@ PreparePlan select_prepare_plan(const PrepareArguments& args, float theta, int q
 }
 
 template <KvCacheStorage Storage, bool BoundedPhase, bool VectorWeights, int QueryHeads,
+          int KvHeads, bool Ragged, bool TokenMajor, int Warps = 4>
+void submit_grid(const PrepareInput<Ragged>& args, PreparePlan plan, cudaStream_t stream) {
+    constexpr int groups      = PrepareGeometry<QueryHeads, KvHeads, Warps>::groups;
+    constexpr bool vector_kv  = KvHeads >= 2 && (NINFER_TARGET_RTX5090 || QueryHeads != 24 ||
+                                                Storage == KvCacheStorage::BFloat16);
+    constexpr int token_limit = TokenMajor ? INT_MAX / groups : INT_MAX;
+    for (std::int64_t row = 0; row < args.batch; row += 65535) {
+        for (std::int64_t token = 0; token < args.tokens; token += token_limit) {
+            auto window        = args;
+            window.row_begin   = static_cast<int>(row);
+            window.token_begin = static_cast<int>(token);
+            const auto rows    = std::min(65535, args.batch - window.row_begin);
+            const auto tokens  = std::min(token_limit, args.tokens - window.token_begin);
+            const dim3 grid =
+                TokenMajor ? dim3(tokens * groups, rows) : dim3(tokens, rows, groups);
+            if constexpr (Ragged) {
+                if (plan.single_segment)
+                    prepare_ragged_kernel<Storage, BoundedPhase, VectorWeights, TokenMajor,
+                                          QueryHeads, KvHeads, vector_kv, true, Warps>
+                        <<<grid, Warps * 32, 0, stream>>>(window);
+                else
+                    prepare_ragged_kernel<Storage, BoundedPhase, VectorWeights, TokenMajor,
+                                          QueryHeads, KvHeads, vector_kv, false, Warps>
+                        <<<grid, Warps * 32, 0, stream>>>(window);
+            } else
+                prepare_kernel<Storage, BoundedPhase, VectorWeights, TokenMajor, QueryHeads,
+                               KvHeads, vector_kv, false, Warps>
+                    <<<grid, Warps * 32, 0, stream>>>(window);
+        }
+    }
+}
+
+template <KvCacheStorage Storage, bool BoundedPhase, bool VectorWeights, int QueryHeads,
           int KvHeads, bool Ragged>
 void submit(const PrepareInput<Ragged>& args, PreparePlan plan, cudaStream_t stream) {
-    const auto launch = [&]<bool TokenMajor, int Warps = 4>() {
-        constexpr int groups = PrepareGeometry<QueryHeads, KvHeads, Warps>::groups;
-        // GB10 benefits from vector BF16 stores in either geometry. Keep the existing
-        // quantized schedule for 24 query heads and use contiguous KV for 16 heads and KV-only.
-        constexpr bool vector_kv  = KvHeads >= 2 && (NINFER_TARGET_RTX5090 || QueryHeads != 24 ||
-                                                    Storage == KvCacheStorage::BFloat16);
-        constexpr int token_limit = TokenMajor ? INT_MAX / groups : INT_MAX;
-        for (std::int64_t row = 0; row < args.batch; row += 65535) {
-            for (std::int64_t token = 0; token < args.tokens; token += token_limit) {
-                auto window        = args;
-                window.row_begin   = static_cast<int>(row);
-                window.token_begin = static_cast<int>(token);
-                const auto rows    = std::min(65535, args.batch - window.row_begin);
-                const auto tokens  = std::min(token_limit, args.tokens - window.token_begin);
-                const dim3 grid =
-                    TokenMajor ? dim3(tokens * groups, rows) : dim3(tokens, rows, groups);
-                if constexpr (Ragged) {
-                    if (plan.single_segment)
-                        prepare_ragged_kernel<Storage, BoundedPhase, VectorWeights, TokenMajor,
-                                              QueryHeads, KvHeads, vector_kv, true, Warps>
-                            <<<grid, Warps * 32, 0, stream>>>(window);
-                    else
-                        prepare_ragged_kernel<Storage, BoundedPhase, VectorWeights, TokenMajor,
-                                              QueryHeads, KvHeads, vector_kv, false, Warps>
-                            <<<grid, Warps * 32, 0, stream>>>(window);
-                } else
-                    prepare_kernel<Storage, BoundedPhase, VectorWeights, TokenMajor, QueryHeads,
-                                   KvHeads, vector_kv, false, Warps>
-                        <<<grid, Warps * 32, 0, stream>>>(window);
-            }
-        }
-    };
     if constexpr (QueryHeads == 16 && BoundedPhase && VectorWeights) {
         if (plan.warps == 8) {
-            launch.template operator()<true, 8>();
+            submit_grid<Storage, BoundedPhase, VectorWeights, QueryHeads, KvHeads, Ragged, true, 8>(
+                args, plan, stream);
             return;
         }
     }
     if constexpr (QueryHeads == 0 && KvHeads != 4)
-        launch.template operator()<true>();
+        submit_grid<Storage, BoundedPhase, VectorWeights, QueryHeads, KvHeads, Ragged, true>(
+            args, plan, stream);
     else if (plan.token_major)
-        launch.template operator()<true>();
+        submit_grid<Storage, BoundedPhase, VectorWeights, QueryHeads, KvHeads, Ragged, true>(
+            args, plan, stream);
     else
-        launch.template operator()<false>();
+        submit_grid<Storage, BoundedPhase, VectorWeights, QueryHeads, KvHeads, Ragged, false>(
+            args, plan, stream);
 }
 
 template <KvCacheStorage Storage, int QueryHeads, int KvHeads, bool Ragged>
@@ -190,17 +195,28 @@ void dispatch_geometry(const PrepareInput<Ragged>& args, PreparePlan plan, cudaS
     }
 }
 
+template <KvCacheStorage Storage, bool Ragged>
+struct PrepareGeometryDispatch {
+    const PrepareInput<Ragged>& args;
+    PreparePlan plan;
+    cudaStream_t stream;
+
+    template <class Geometry>
+    void operator()() const {
+        dispatch_geometry<Storage, Geometry::query_heads, Geometry::kv_heads, Ragged>(
+            args, plan, stream);
+    }
+};
+
 template <KvCacheStorage Storage, bool Queries, bool Ragged>
 void dispatch(const PrepareInput<Ragged>& args, PreparePlan plan, int query_heads,
               cudaStream_t stream) {
     if constexpr (Queries) {
-        dispatch_head_geometry({query_heads, args.kv_heads}, [&]<class Geometry> {
-            dispatch_geometry<Storage, Geometry::query_heads, Geometry::kv_heads, Ragged>(
-                args, plan, stream);
-        });
+        dispatch_head_geometry({query_heads, args.kv_heads},
+                               PrepareGeometryDispatch<Storage, Ragged>{args, plan, stream});
     } else if (args.kv_heads == 1) {
         dispatch_geometry<Storage, 0, 1, Ragged>(args, plan, stream);
-#if NINFER_TARGET_RTX5090
+#if NINFER_TARGET_RTX5090 || NINFER_TARGET_V100
     } else if (args.kv_heads == 4) {
         dispatch_geometry<Storage, 0, 4, Ragged>(args, plan, stream);
 #endif
@@ -217,6 +233,7 @@ void launch(const PrepareInput<Ragged>& args, PreparePlan plan, KvCacheStorage s
         dispatch<KvCacheStorage::BFloat16, Queries, Ragged>(args, plan, query_heads,
                                                             execution.stream());
         break;
+#if !NINFER_TARGET_V100
     case KvCacheStorage::Int8Group64:
         dispatch<KvCacheStorage::Int8Group64, Queries, Ragged>(args, plan, query_heads,
                                                                execution.stream());
@@ -233,6 +250,7 @@ void launch(const PrepareInput<Ragged>& args, PreparePlan plan, KvCacheStorage s
         dispatch<KvCacheStorage::Fp8KeyNvfp4Value, Queries, Ragged>(args, plan, query_heads,
                                                                     execution.stream());
         break;
+#endif
     default:
         throw std::invalid_argument("qsa_prepare: unsupported KV storage");
     }

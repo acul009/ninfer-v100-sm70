@@ -29,6 +29,23 @@ function(ninfer_linear_format_tests family)
   endforeach()
 endfunction()
 
+if(NINFER_TARGET STREQUAL "v100")
+  ninfer_add_op_test(ninfer_linear_v100_test
+    PROCESSORS 2 COST 60
+    SOURCES "${CMAKE_CURRENT_LIST_DIR}/v100/test.cpp"
+            "${CMAKE_CURRENT_LIST_DIR}/add/runner.cpp"
+            "${CMAKE_CURRENT_LIST_DIR}/swiglu/runner.cpp"
+            "${CMAKE_CURRENT_LIST_DIR}/projection/runner.cpp"
+            "${CMAKE_CURRENT_LIST_DIR}/projection/output_scan.cu"
+            "${CMAKE_CURRENT_LIST_DIR}/split/runner.cpp"
+    LIBRARIES ninfer_linear_test_support)
+  ninfer_add_op_test(ninfer_linear_topk_v100_test
+    PROCESSORS 2 COST 60
+    SOURCES "${CMAKE_CURRENT_LIST_DIR}/topk/test.cpp" "${CMAKE_CURRENT_LIST_DIR}/topk/keys.cpp"
+    LIBRARIES ninfer_linear_test_support)
+  return()
+endif()
+
 ninfer_linear_suite(projection
   test.cpp runner.cpp output_scan.cu cases_bf16.cpp cases_q4.cpp cases_q5.cpp cases_q6.cpp cases_q8.cpp
   cases_fp8.cpp cases_nvfp4.cpp cases_bank.cpp cases_native.cpp)

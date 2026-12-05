@@ -1,5 +1,6 @@
 #include "core/decode_graph.h"
 
+#include "core/cuda_graph_api.h"
 #include "core/device.h"
 #include "core/nvtx.h"
 
@@ -51,7 +52,7 @@ cudaGraph_t active_capture(cudaStream_t stream) {
     cudaStreamCaptureStatus status;
     cudaGraph_t graph = nullptr;
     check_graph(
-        cudaStreamGetCaptureInfo(stream, &status, nullptr, &graph, nullptr, nullptr, nullptr),
+        cuda_graph_api::capture_info(stream, &status, nullptr, &graph, nullptr, nullptr, nullptr),
         "cudaStreamGetCaptureInfo");
     if (status != cudaStreamCaptureStatusActive)
         throw std::logic_error("inline graph recording requires an active parent capture");
@@ -83,13 +84,13 @@ bool cooperative_kernel(cudaGraphNode_t node) {
 
 std::vector<cudaGraphNode_t> dependent_nodes(cudaGraphNode_t node) {
     std::size_t count = 0;
-    check_graph(cudaGraphNodeGetDependentNodes(node, nullptr, nullptr, &count),
+    check_graph(cuda_graph_api::get_dependent_nodes(node, nullptr, nullptr, &count),
                 "cudaGraphNodeGetDependentNodes");
     std::vector<cudaGraphNode_t> nodes(count);
     if (count) {
         // Omitting edge data makes CUDA reject queries that include programmatic edges.
         std::vector<cudaGraphEdgeData> edges(count);
-        check_graph(cudaGraphNodeGetDependentNodes(node, nodes.data(), edges.data(), &count),
+        check_graph(cuda_graph_api::get_dependent_nodes(node, nodes.data(), edges.data(), &count),
                     "cudaGraphNodeGetDependentNodes");
     }
     return nodes;
@@ -190,14 +191,14 @@ DecodeGraphChild DecodeGraphDefinition::append_to(cudaStream_t stream) const {
     const cudaGraphNode_t* dependencies = nullptr;
     std::size_t count                   = 0;
     check_graph(
-        cudaStreamGetCaptureInfo(stream, &status, nullptr, &parent, &dependencies, nullptr, &count),
+        cuda_graph_api::capture_info(stream, &status, nullptr, &parent, &dependencies, nullptr, &count),
         "cudaStreamGetCaptureInfo");
     if (!ready() || status != cudaStreamCaptureStatusActive)
         throw std::logic_error("appending a child requires a definition and active capture");
     DecodeGraphChild child;
     check_graph(cudaGraphAddChildGraphNode(&child.node, parent, dependencies, count, graph_),
                 "cudaGraphAddChildGraphNode");
-    check_graph(cudaStreamUpdateCaptureDependencies(stream, &child.node, nullptr, 1,
+    check_graph(cuda_graph_api::update_capture_deps(stream, &child.node, nullptr, 1,
                                                     cudaStreamSetCaptureDependencies),
                 "cudaStreamUpdateCaptureDependencies");
     return child;

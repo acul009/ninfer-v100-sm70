@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ninfer/ops/qsa.h"
+#include "core/platform.h"
 #include "ops/common/host/operands.h"
 
 #include <array>
@@ -11,6 +12,15 @@
 #include <string>
 
 namespace ninfer::ops::detail::qsa {
+
+constexpr bool supports_qsa_cache(KvCacheStorage storage) {
+    if (storage == KvCacheStorage::BFloat16) return true;
+    return !NINFER_TARGET_V100 &&
+           (storage == KvCacheStorage::Int8Group64 ||
+            storage == KvCacheStorage::Fp8E4m3fnGroup128Ue8m0 ||
+            storage == KvCacheStorage::Nvfp4Group16 ||
+            storage == KvCacheStorage::Fp8KeyNvfp4Value);
+}
 
 struct ViewValidation {
     const char* op;
