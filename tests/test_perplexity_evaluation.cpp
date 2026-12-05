@@ -1,3 +1,4 @@
+#include "core/platform.h"
 #include "evaluation.h"
 #include "options.h"
 #include "report.h"
@@ -62,11 +63,13 @@ int check_options(const Files& files) {
     using product::EntryPoint;
     int failures        = 0;
     const auto defaults = parse({"ninfer-perplexity", "model.ninfer", "--text", "text.txt"});
+    constexpr auto default_kv = NINFER_TARGET_V100 ? KvCacheStorage::BFloat16
+                                                   : KvCacheStorage::Fp8E4m3fnGroup128Ue8m0;
     failures +=
         require(defaults.context == 4096 && defaults.stride == 2048 &&
                     defaults.launch.engine.max_context == 4096 &&
                     defaults.launch.engine.purpose == EnginePurpose::CausalScoring &&
-                    defaults.launch.engine.kv_cache == KvCacheStorage::Fp8E4m3fnGroup128Ue8m0 &&
+                    defaults.launch.engine.kv_cache == default_kv &&
                     defaults.launch.engine.linear_state_dtype == LinearStateDType::Float32,
                 "PPL defaults changed");
     const auto window = parse({"ninfer-perplexity", "model.ninfer", "--text", "text.txt",
@@ -142,7 +145,7 @@ device = 0
                "--prefill-chunk", "128"});
     failures += require(overridden.launch.engine.max_context == 16384 &&
                             overridden.launch.engine.prefill_chunk == 128 &&
-                            overridden.launch.engine.kv_cache == defaults.launch.engine.kv_cache &&
+                            overridden.launch.engine.kv_cache == KvCacheStorage::Fp8E4m3fnGroup128Ue8m0 &&
                             overridden.launch.engine.linear_state_dtype ==
                                 LinearStateDType::BFloat16,
                         "CLI did not override PPL startup config");
@@ -244,8 +247,9 @@ int check_report(const Files& files) {
         run.startup.load.prefill_signature = "sig";
         run.engine.linear_state_dtype      = LinearStateDType::Float32;
         const auto fp32_dir                = prepare_output_directory(fp32_opts, run, corpus);
+        const std::string kv_segment = kv_cache_profile_info(run.engine.kv_cache).name;
         failures += require(
-            fp32_dir.parent_path().parent_path().parent_path().filename() == "fp8",
+            fp32_dir.parent_path().parent_path().parent_path().filename() == kv_segment,
             "default fp32 PPL output directory changed its kv_dtype segment");
 
         auto bf16_opts = parse({"ninfer-perplexity", "model.ninfer", "--text", "text.txt",
@@ -256,7 +260,7 @@ int check_report(const Files& files) {
                             "bf16 PPL report lost linear_state_dtype");
         const auto bf16_dir = prepare_output_directory(bf16_opts, run, corpus);
         failures += require(
-            bf16_dir.parent_path().parent_path().parent_path().filename() == "fp8-ls_bf16",
+            bf16_dir.parent_path().parent_path().parent_path().filename() == kv_segment + "-ls_bf16",
             "bf16 PPL output directory did not append -ls_bf16 to the kv_dtype segment");
         std::ostringstream bf16_summary;
         write_report(bf16_dir, bf16_report, bf16_summary);

@@ -26,5 +26,6 @@ using ContextKVMaterializeSchedule = std::span<const ContextKVMaterializeImpleme
 // Routes are ordered by their inclusive upper bound on live prefix capacity.
 ContextKVMaterializeSchedule context_kv_materialize_schedule(const ContextKVMaterializeProfile&);
 ContextKVMaterializeSchedule bf16_context_kv_materialize_schedule();
+ContextKVMaterializeSchedule q8_context_kv_materialize_schedule(int hidden_size);
 
 } // namespace ninfer::ops::detail

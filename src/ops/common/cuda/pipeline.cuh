@@ -12,6 +12,9 @@ namespace ninfer::ops::common {
 template <int Bytes, Cache Policy = Cache::ca>
 __device__ __forceinline__ void cp_async(void* smem_dst, const void* gmem_src) {
     static_assert(Bytes == 4 || Bytes == 8 || Bytes == 16, "cp_async supports 4, 8, or 16 bytes");
+#if __CUDA_ARCH__ < 800
+    __pipeline_memcpy_async(smem_dst, gmem_src, Bytes);
+#else
     if constexpr (Policy == Cache::cg) {
         static_assert(Bytes == 16, "cp.async.cg requires a 16-byte copy");
         asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n"
@@ -22,6 +25,7 @@ __device__ __forceinline__ void cp_async(void* smem_dst, const void* gmem_src) {
                      :
                      : "r"(smem_addr(smem_dst)), "l"(gmem_src), "n"(Bytes));
     }
+#endif
 }
 
 template <int Bytes, Cache Policy = Cache::ca>
@@ -29,6 +33,9 @@ __device__ __forceinline__ void cp_async_zfill(void* smem_dst, const void* gmem_
                                                int src_bytes) {
     static_assert(Bytes == 4 || Bytes == 8 || Bytes == 16,
                   "cp_async_zfill supports 4, 8, or 16 bytes");
+#if __CUDA_ARCH__ < 800
+    __pipeline_memcpy_async(smem_dst, gmem_src, Bytes, Bytes - src_bytes);
+#else
     if constexpr (Policy == Cache::cg) {
         static_assert(Bytes == 16, "cp.async.cg requires a 16-byte copy");
         asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n"
@@ -39,6 +46,7 @@ __device__ __forceinline__ void cp_async_zfill(void* smem_dst, const void* gmem_
                      :
                      : "r"(smem_addr(smem_dst)), "l"(gmem_src), "n"(Bytes), "r"(src_bytes));
     }
+#endif
 }
 
 template <Cache Policy>
@@ -55,12 +63,22 @@ __device__ __forceinline__ void cp_async_cache_hint(void* destination, const voi
     }
 }
 
-__device__ __forceinline__ void cp_commit() { asm volatile("cp.async.commit_group;\n"); }
+__device__ __forceinline__ void cp_commit() {
+#if __CUDA_ARCH__ >= 800
+    asm volatile("cp.async.commit_group;\n");
+#else
+    __pipeline_commit();
+#endif
+}
 
 template <int Groups>
 __device__ __forceinline__ void cp_wait() {
     static_assert(Groups >= 0 && Groups <= 7, "cp_wait group count must fit the PTX immediate");
+#if __CUDA_ARCH__ >= 800
     asm volatile("cp.async.wait_group %0;\n" : : "n"(Groups));
+#else
+    __pipeline_wait_prior(Groups);
+#endif
 }
 
 template <int Bytes>

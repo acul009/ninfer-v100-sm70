@@ -1,4 +1,5 @@
 #include "conv_fixture.h"
+#include "core/platform.h"
 #include "gate_fixture.h"
 #include "core/decode_graph.h"
 #include "ops/suite.h"
@@ -168,7 +169,8 @@ int run(int h, int t, int b, bool strided = false, bool live_zero = false, bool 
         failures += out.device->verify_guards("state guards");
         g.residual.upload();
     }
-    if (workspace.used() != 0 || workspace.peak_used() > bytes || (t * b <= 8 && bytes != 0))
+    if (workspace.used() != 0 || workspace.peak_used() > bytes ||
+        (!NINFER_TARGET_V100 && t * b <= 8 && bytes != 0))
         ++failures;
     return failures;
 }

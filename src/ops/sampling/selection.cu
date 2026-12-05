@@ -173,11 +173,11 @@ __launch_bounds__(kBlockThreads, MinBlocks) __global__
                     }
                 }
             }
-            best = __reduce_max_sync(0xffffffffU, best);
+            best = warp_max_key(best);
             if ((tid & 31) == 0) storage.greedy_warp_compact[tid >> 5] = best;
             __syncthreads();
             if (tid < 32) {
-                best = __reduce_max_sync(0xffffffffU,
+                best = warp_max_key(
                                          tid < kBlockThreads / 32 ? storage.greedy_warp_compact[tid]
                                                                   : 0U);
                 if (tid == 0) result[0] = sampling_expand_bf16_tile_sort_key<Compact>(best, origin);

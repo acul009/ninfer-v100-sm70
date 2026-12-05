@@ -37,9 +37,10 @@ float decode(std::uint64_t key) {
 
 quantized_weight::PackedWeight weight(QType type, Recipe recipe) {
     quantized_weight::PackedWeight p;
-    const auto layout = type == QType::BF16    ? QuantLayout::Contiguous
-                        : type == QType::MXFP8 ? QuantLayout::RowGroupScale
-                                               : QuantLayout::RowSplit;
+    const auto layout = type == QType::BF16                  ? QuantLayout::Contiguous
+                        : type == QType::MXFP8               ? QuantLayout::RowGroupScale
+                        : type == QType::FP8_E4M3FN_ROW_BF16 ? QuantLayout::RowScale
+                                                             : QuantLayout::RowSplit;
     const std::array<std::uint64_t, 2> shape{N, K};
     p.geometry = weight_geometry(type, layout, shape);
     p.payload.resize(p.geometry.bytes, 0);
@@ -60,6 +61,11 @@ quantized_weight::PackedWeight weight(QType type, Recipe recipe) {
         if (type == QType::BF16) {
             const auto v = f32_to_bf16(std::ldexp(float(code), exponent));
             quantized_weight::detail::store_u16_le(p.payload, (std::size_t(row) * K + k) * 2, v);
+        } else if (type == QType::FP8_E4M3FN_ROW_BF16) {
+            p.payload[std::size_t(row) * K + k] =
+                float_codec::encode_e4m3fn_rne_satfinite(float(code));
+            quantized_weight::detail::store_u16_le(p.payload, p.scale_plane_offset + row * 2,
+                                                   f32_to_bf16(std::ldexp(1.f, exponent)));
         } else if (type == QType::MXFP8) {
             p.payload[std::size_t(row) * K + k] =
                 float_codec::encode_e4m3fn_rne_satfinite(float(code));
@@ -253,6 +259,22 @@ int run(QType type, Recipe recipe, std::span<const Call> calls) {
 } // namespace
 
 void add_topk_keys_cases(ninfer::test::linear_suite::Suite& suite) {
+#if NINFER_TARGET_V100
+    for (auto type : {QType::BF16, QType::FP8_E4M3FN_ROW_BF16}) {
+        for (auto recipe : {Recipe::Precise, Recipe::Zero, Recipe::Dense}) {
+            suite.add(linear_suite::make_case(
+                          linear_suite::format_name(type), N, K, 3, ops::LinearPolicy::A16Only,
+                          linear_suite::Execution::Graph, "keys/" + std::to_string(int(recipe))),
+                      [=] {
+                          const std::array<Call, 4> cases{{{1, 1, 0, Domain, recipe},
+                                                           {3, 1, N, Domain, recipe, true},
+                                                           {3, 1, N, N + 5, recipe},
+                                                           {3, 1, N, N, recipe}}};
+                          return run(type, recipe, cases);
+                      });
+        }
+    }
+#endif
 #if NINFER_TARGET_SPARK
     for (auto type : {QType::BF16, QType::MXFP8, QType::Q4_G64_FP16}) {
         std::vector<Call> calls;

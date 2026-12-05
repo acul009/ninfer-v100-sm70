@@ -1,3 +1,8 @@
+if(NINFER_TARGET STREQUAL "v100")
+  target_sources(ninfer_ops PRIVATE moe/weights.cpp moe/operands.cpp moe/v100/entry.cu)
+  return()
+endif()
+
 target_sources(ninfer_ops PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/weights.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/operands.cpp"

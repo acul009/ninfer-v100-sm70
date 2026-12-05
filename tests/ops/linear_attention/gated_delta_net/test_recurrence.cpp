@@ -1173,8 +1173,13 @@ int ragged_capacity_enumeration() {
             ++failures;
         }
     }
+    constexpr int max = std::numeric_limits<int>::max();
+    if (NINFER_TARGET_V100) {
+        if (ops::gated_delta_net_ragged_workspace_capacity_bytes(max, max, 1, max, 1, max) != 0)
+            ++failures;
+        return failures;
+    }
     try {
-        constexpr int max = std::numeric_limits<int>::max();
         (void)ops::gated_delta_net_ragged_workspace_capacity_bytes(max, max, 1, max, 1, max);
         std::cerr << "ragged capacity accepted a workspace size overflow\n";
         ++failures;

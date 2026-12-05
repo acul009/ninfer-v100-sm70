@@ -34,7 +34,7 @@ inline int indexer_workers(int waves, int sms, std::int64_t tasks) {
                                                      std::numeric_limits<int>::max()));
 }
 
-enum class IndexerScore { Mma, Simt16, Simt8, Tma };
+enum class IndexerScore { Mma, Simt16, Simt8, Tma, Simt32 };
 
 struct IndexerWindowPlan {
     int query_tile, score_workers, select_workers;

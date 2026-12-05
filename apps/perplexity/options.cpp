@@ -62,6 +62,7 @@ Options parse_options(int argc, char** argv) {
 }
 
 std::string usage_text() {
+    const auto defaults = product::default_launch_options(product::EntryPoint::Perplexity);
     return product::startup_usage_text("ninfer-perplexity", product::EntryPoint::Perplexity) + R"(
 perplexity:
   --corpus FILE / --text FILE
@@ -75,7 +76,8 @@ perplexity:
 
 The scoring window and stride define the metric. They are independent of prefill chunk size.
 Engine max-context defaults to the window unless set in TOML or with --max-context;
-the scoring window must fit that limit. KV defaults to fp8.
+the scoring window must fit that limit. KV defaults to )" +
+           kv_cache_profile_info(defaults.engine.kv_cache).name + R"(.
 Public startup/deployment settings come from TOML; corpus and window options are command-line only.
 Generation-only TOML settings do not apply. Engine causal scoring uses fresh Text State/KV for
 each window, the main head, one request, and no speculative decoding, Graph or prefix reuse.

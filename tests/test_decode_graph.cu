@@ -1,5 +1,6 @@
 #include "core/arena.h"
 #include "core/buffer.h"
+#include "core/cuda_graph_api.h"
 #include "core/decode_graph.h"
 #include "core/device.h"
 
@@ -103,7 +104,7 @@ int check_kernel_slice(ninfer::DeviceContext& device, unsigned count) {
             cudaStreamCaptureStatus status;
             cudaGraph_t graph        = nullptr;
             std::size_t dependencies = 0, roots = 0;
-            CUDA_CHECK(cudaStreamGetCaptureInfo(stream, &status, nullptr, &graph, nullptr, nullptr,
+            CUDA_CHECK(ninfer::cuda_graph_api::capture_info(stream, &status, nullptr, &graph, nullptr, nullptr,
                                                 &dependencies));
             CUDA_CHECK(cudaGraphGetRootNodes(graph, nullptr, &roots));
             if (status != cudaStreamCaptureStatusActive || dependencies != 2 || roots != 2)

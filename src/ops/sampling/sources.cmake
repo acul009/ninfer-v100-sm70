@@ -7,4 +7,6 @@ target_sources(ninfer_ops PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/token_counts.cu"
 )
 
-include("${CMAKE_CURRENT_LIST_DIR}/markov_head/sources.cmake")
+if(NOT NINFER_TARGET STREQUAL "v100")
+  include("${CMAKE_CURRENT_LIST_DIR}/markov_head/sources.cmake")
+endif()

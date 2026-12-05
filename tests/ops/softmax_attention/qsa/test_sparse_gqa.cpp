@@ -873,8 +873,9 @@ int validation(DeviceContext& device) {
         });
     const auto graph_profile = [&](ContextBucket bucket) {
         // Both bucket working sets fit in L2 at B=1 with FP8 cache and two KV heads.
-        return ops::qsa_sparse_gqa_graph_profile(KvCacheStorage::Fp8E4m3fnGroup128Ue8m0, 24, 2,
-                                                 bucket, 1, 16, sms);
+        const auto storage = NINFER_TARGET_V100 ? KvCacheStorage::BFloat16
+                                                : KvCacheStorage::Fp8E4m3fnGroup128Ue8m0;
+        return ops::qsa_sparse_gqa_graph_profile(storage, 24, 2, bucket, 1, 16, sms);
     };
     if (graph_profile(ContextBucket::K8) != graph_profile(ContextBucket::K16)) {
         std::cerr << "QSA profiles differ within the same L2 regime\n";
@@ -882,8 +883,16 @@ int validation(DeviceContext& device) {
     }
     for (auto storage : {KvCacheStorage::BFloat16, KvCacheStorage::Int8Group64,
                          KvCacheStorage::Fp8E4m3fnGroup128Ue8m0, KvCacheStorage::Nvfp4Group16,
-                         KvCacheStorage::Fp8KeyNvfp4Value})
-        for (int batch : {1, 8}) failures += check_capacity(storage, 24, 2, batch, 4096, sms);
+                         KvCacheStorage::Fp8KeyNvfp4Value}) {
+        if (NINFER_TARGET_V100 && storage != KvCacheStorage::BFloat16) {
+            failures += rejects([&] {
+                (void)ops::qsa_sparse_gqa_workspace_capacity_bytes(
+                    storage, 24, 2, ContextBucket::K2, 1, 1, 1, sms);
+            });
+        } else {
+            for (int batch : {1, 8}) failures += check_capacity(storage, 24, 2, batch, 4096, sms);
+        }
+    }
     return failures;
 }
 
@@ -1270,6 +1279,16 @@ void add_four_head_storage_cases(OpSuite& suite, KvCacheStorage storage) {
 
 int main(int argc, char** argv) {
     OpSuite suite;
+#if NINFER_TARGET_V100
+    for (const auto [qh, kh] : {std::pair{16, 2}, std::pair{24, 4}}) {
+        suite.add("sparse_gqa/bf16/qwen4/h" + std::to_string(qh) + "_" + std::to_string(kh),
+                  [=] {
+                      return run(cuda_environment().context, 4, 2, 8195, true, 512, 1.8F, false,
+                                 KvCacheStorage::BFloat16, 3, qh, false, kh);
+                  },
+                  {{"format", "bf16"}, {"suite", "qwen4"}});
+    }
+#endif
     for (auto storage : {KvCacheStorage::BFloat16, KvCacheStorage::Int8Group64,
                          KvCacheStorage::Fp8E4m3fnGroup128Ue8m0, KvCacheStorage::Nvfp4Group16,
                          KvCacheStorage::Fp8KeyNvfp4Value}) {

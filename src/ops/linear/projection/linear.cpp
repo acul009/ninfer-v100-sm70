@@ -1,4 +1,9 @@
 #include "core/weight.h"
+#include "core/platform.h"
+#if NINFER_TARGET_V100
+#    include "ops/linear/v100/projection.h"
+#    include "ops/linear/split/operands.h"
+#endif
 #include "ninfer/ops/linear.h"
 
 #include "ops/linear/projection/bf16/bf16_dispatch.h"
@@ -79,10 +84,17 @@ void validate_linear_semantics(const Tensor& x, const Weight& w, const Tensor& o
         throw std::invalid_argument("linear: x/out must be non-null and 16-byte aligned");
     }
     validate_linear_policy(policy);
+#if NINFER_TARGET_V100
+    detail::volta::validate_projection_profile(w.qtype, w.n, w.k);
+    detail::linear_split::validate_operands(x, {w}, std::span<const Tensor>(&out, 1), execution);
+#endif
 }
 
 void dispatch_linear(const Tensor& x, const Weight& w, Tensor& out, LinearPolicy policy,
                      MemoryArena* workspace, cudaStream_t stream) {
+#if NINFER_TARGET_V100
+    detail::volta::project_rows(x, w, 0, out, stream);
+#else
     switch (w.qtype) {
     case QType::Q4_G64_FP16:
         detail::q4_dispatch(x, w, out, policy, stream);
@@ -119,6 +131,7 @@ void dispatch_linear(const Tensor& x, const Weight& w, Tensor& out, LinearPolicy
         break;
     }
     throw std::invalid_argument("linear: unsupported weight qtype");
+#endif
 }
 
 } // namespace
@@ -131,6 +144,10 @@ std::size_t linear_workspace_capacity_bytes(QType qtype, std::int32_t output_row
         throw std::invalid_argument("linear workspace: invalid token interval");
     }
 
+#if NINFER_TARGET_V100
+    detail::volta::validate_projection_profile(qtype, output_rows, input_rows);
+    return 0;
+#else
     switch (qtype) {
     case QType::Q4_G64_FP16:
         (void)detail::select_q4_launch(output_rows, input_rows, min_tokens, policy);
@@ -172,6 +189,7 @@ std::size_t linear_workspace_capacity_bytes(QType qtype, std::int32_t output_row
         break;
     }
     throw std::invalid_argument("linear workspace: unsupported weight qtype");
+#endif
 }
 
 void linear(const Tensor& x, const Weight& w, Tensor& out, LinearPolicy policy,

@@ -703,6 +703,9 @@ inline double native_value(const std::vector<std::uint8_t>& bytes, const WeightG
     const auto index = (matrix * n + row) * k + column;
     if (g.format == QType::BF16)
         return static_cast<double>(bf16_to_f32(load_u16_le(bytes, index * 2)));
+    if (g.format == QType::FP8_E4M3FN_ROW_BF16)
+        return decode_e4m3fn(bytes[index]) *
+               bf16_to_f32(load_u16_le(bytes, g.scale_offset + (matrix * n + row) * 2));
     if (g.format == QType::Q4_G64_FP16) {
         const auto nibble = (bytes[index / 2] >> (column % 2 * 4)) & 15;
         const int code    = (static_cast<int>(nibble) ^ 8) - 8;

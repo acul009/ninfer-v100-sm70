@@ -28,8 +28,7 @@ template <class T, class Scale>
 __device__ __forceinline__ float apply_softcap(float x, Softcap<Scale> p) {
     if constexpr (std::is_same_v<T, Bf16>) {
         const float q = static_cast<float>(Scale(x) * p.reciprocal);
-        float tanh_q;
-        asm("tanh.approx.f32 %0, %1;" : "=f"(tanh_q) : "f"(q));
+        const float tanh_q = common::tanh_approx(q);
         // Preserve tiny BF16 inputs, including subnormals, without using the quotient.
         return fabsf(q) < 0x1p-8f ? x : p.cap * tanh_q;
     }
@@ -97,20 +96,23 @@ __launch_bounds__(Block) __global__
     }
 }
 
+template <int Width, class T, class Scale>
+void launch(const Tensor& x, Tensor& out, std::uint64_t n, Softcap<Scale> params,
+            cudaStream_t stream) {
+    constexpr int block = 128;
+    const int grid      = std::min<std::uint64_t>(
+        common::div_up(common::div_up(n, std::uint64_t(Width)), std::uint64_t(block)), 32768);
+    logit_softcap_kernel<T, Scale, Width, block><<<grid, block, 0, stream>>>(
+        static_cast<const T*>(x.data), static_cast<T*>(out.data), n, params);
+}
+
 template <class T, class Scale>
 void launch(const Tensor& x, Tensor& out, std::uint64_t n, Softcap<Scale> params,
             cudaStream_t stream) {
-    const auto submit = [&]<int Width> {
-        constexpr int block = 128;
-        const int grid      = std::min<std::uint64_t>(
-            common::div_up(common::div_up(n, std::uint64_t(Width)), std::uint64_t(block)), 32768);
-        logit_softcap_kernel<T, Scale, Width, block><<<grid, block, 0, stream>>>(
-            static_cast<const T*>(x.data), static_cast<T*>(out.data), n, params);
-    };
     if (operand::aligned(x.data, 16) && operand::aligned(out.data, 16))
-        submit.template operator()<16 / sizeof(T)>();
+        launch<16 / sizeof(T), T>(x, out, n, params, stream);
     else
-        submit.template operator()<1>();
+        launch<1, T>(x, out, n, params, stream);
 }
 
 template <class T>

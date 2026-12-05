@@ -2,7 +2,9 @@
 add_library(ninfer_ops SHARED)
 ninfer_internal_includes(ninfer_ops)
 ninfer_cuda_library(ninfer_ops)
-target_link_libraries(ninfer_ops PUBLIC ninfer_core PRIVATE ninfer_ops_non_rdc)
+target_link_libraries(ninfer_ops PUBLIC ninfer_core)
+
+target_link_libraries(ninfer_ops PRIVATE ninfer_ops_non_rdc)
 
 # Non-RDC kernels keep instruction and register-allocation choices within one translation unit.
 # This private PIC archive joins the shared library through host launchers.
@@ -22,10 +24,12 @@ include("${CMAKE_CURRENT_LIST_DIR}/sampling/sources.cmake")
 include("${CMAKE_CURRENT_LIST_DIR}/sequence/sources.cmake")
 include("${CMAKE_CURRENT_LIST_DIR}/dynamic_grouped_conv/sources.cmake")
 include("${CMAKE_CURRENT_LIST_DIR}/gated_residual/sources.cmake")
-include("${CMAKE_CURRENT_LIST_DIR}/loop_message/sources.cmake")
-include("${CMAKE_CURRENT_LIST_DIR}/mhc/sources.cmake")
-include("${CMAKE_CURRENT_LIST_DIR}/block_attn_res/sources.cmake")
-include("${CMAKE_CURRENT_LIST_DIR}/short_conv/sources.cmake")
+if(NOT NINFER_TARGET STREQUAL "v100")
+  include("${CMAKE_CURRENT_LIST_DIR}/loop_message/sources.cmake")
+  include("${CMAKE_CURRENT_LIST_DIR}/mhc/sources.cmake")
+  include("${CMAKE_CURRENT_LIST_DIR}/block_attn_res/sources.cmake")
+  include("${CMAKE_CURRENT_LIST_DIR}/short_conv/sources.cmake")
+endif()
 include("${CMAKE_CURRENT_LIST_DIR}/kv_cache/sources.cmake")
 include("${CMAKE_CURRENT_LIST_DIR}/linear/sources.cmake")
 include("${CMAKE_CURRENT_LIST_DIR}/linear_attention/sources.cmake")

@@ -1,6 +1,7 @@
 #include "ninfer/ops/gated_rmsnorm_linear.h"
 #include "ninfer/ops/rmsnorm.h"
 #include "core/layout.h"
+#include "core/platform.h"
 #include "ops/common/cuda/memory.cuh"
 #include "ops/common/cuda/reduce.cuh"
 #include "ops/common/host/operands.h"
@@ -19,6 +20,7 @@ namespace ninfer::ops {
 namespace {
 using namespace detail::rmsnorm;
 
+#if !NINFER_TARGET_V100
 __device__ float token_max(float value, float* maxima) {
     const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
     value = common::warp_max(value);
@@ -225,6 +227,8 @@ void launch_gated_fp8(const Tensor& x, const Tensor& norm_weight, const Tensor& 
     CUDA_CHECK(cudaGetLastError());
 }
 
+#endif
+
 bool valid_gate(GatedRmsNormGate gate_type) noexcept {
     return gate_type == GatedRmsNormGate::SiLU || gate_type == GatedRmsNormGate::Sigmoid;
 }
@@ -252,6 +256,7 @@ std::size_t gated_rmsnorm_linear_workspace_capacity_bytes(
     const auto linear_bytes =
         linear_workspace_capacity_bytes(qtype, output_rows, input_rows, policy, min_tokens,
                                         max_tokens);
+#if !NINFER_TARGET_V100
     if (qtype == QType::FP8_E4M3FN_ROW_BF16 && head_dim == 128 &&
         detail::fp8_linear_uses_a8(output_rows, input_rows, policy, min_tokens, max_tokens)) {
         // Find the first token extent in [min_tokens, max_tokens] that enters A8.
@@ -273,6 +278,7 @@ std::size_t gated_rmsnorm_linear_workspace_capacity_bytes(
         }
         return peak;
     }
+#endif
     WorkspaceLayoutBuilder layout;
     (void)layout.alloc(DType::BF16, {input_rows, max_tokens});
     if (linear_bytes) (void)layout.alloc_bytes(linear_bytes);
@@ -309,6 +315,7 @@ void gated_rmsnorm_linear(const Tensor& x, const Tensor& norm_weight, const Tens
     for (const Tensor* in : {&x, &norm_weight, &gate})
         operand::disjoint(operand::range(*in, op), out_range, op);
 
+#if !NINFER_TARGET_V100
     if (weight.qtype == QType::FP8_E4M3FN_ROW_BF16 && head_dim == 128 &&
         detail::fp8_linear_uses_a8(weight.n, weight.k, policy, tokens, tokens)) {
         common::validate_fp8_weight(weight, op);
@@ -343,6 +350,7 @@ void gated_rmsnorm_linear(const Tensor& x, const Tensor& norm_weight, const Tens
         return;
     }
 
+#endif
     auto scope      = workspace.scope();
     auto normalized = workspace.alloc(DType::BF16, {head_dim, heads, tokens});
     if (gate_type == GatedRmsNormGate::SiLU)

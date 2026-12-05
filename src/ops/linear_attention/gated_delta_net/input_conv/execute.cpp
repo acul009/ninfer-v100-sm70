@@ -7,12 +7,19 @@
 #include "ops/linear_attention/gated_delta_net/input_conv/q8/launch.h"
 #include "ops/linear_attention/gated_delta_net/input_conv/workspace.h"
 #include <stdexcept>
+#if NINFER_TARGET_V100
+#    include "ops/linear/v100/projection.h"
+#endif
 
 namespace ninfer::ops::detail::gdn_input {
 
 void launch_projection(const Tensor& x, const WeightOperands& weights, ProjectedOutputs out,
                        ProjectionPlan plan, const Scratch& scratch, cudaStream_t stream) {
     const auto& w = *weights.first;
+#if NINFER_TARGET_V100
+    volta::project_rows(x, w, 0, out.qkv, stream);
+    volta::project_rows(x, w, out.qkv.ne[0], out.z, stream);
+#else
     switch (weights.format) {
     case Format::Q4Q5:
         q4_q5_gdn_input_dispatch(x, w, *weights.second, out.qkv, out.z, stream);
@@ -35,12 +42,14 @@ void launch_projection(const Tensor& x, const WeightOperands& weights, Projected
             launch_nvfp4_gdn_input_a16(x, w, out.qkv, out.z, stream);
         break;
     }
+#endif
 }
 
 void launch_snapshot(const Tensor& x, const WeightOperands& weights, const Tensor& conv,
                      ConstStateFieldView state, HistoryDestination destination, const Tensor& valid,
                      GdnConvOutputs out, Batch batch, ConvPlan plan, const Scratch& scratch,
                      cudaStream_t stream) {
+#if !NINFER_TARGET_V100
     const auto& w = *weights.first;
     switch (plan.kernel) {
     case ConvKernel::Q4Q5Fused:
@@ -84,17 +93,20 @@ void launch_snapshot(const Tensor& x, const WeightOperands& weights, const Tenso
     case ConvKernel::Materialized:
         break;
     }
+#endif
     const Tensor flat_x = x.view({weights.geometry.input_rows, batch.columns()});
     Tensor flat_z       = out.z.view({weights.geometry.value_rows, batch.columns()});
     launch_projection(flat_x, weights, {scratch.projected, flat_z}, plan.projection, scratch,
                       stream);
     const Tensor projected =
         scratch.projected.view({weights.geometry.channels(), batch.tokens, batch.rows});
+#if !NINFER_TARGET_V100
     if (plan.post != ProjectedConvKernel::Sequential)
         launch_gdn_projected_conv_parallel_snapshot(projected, conv, state, valid, destination,
                                                     out.query, out.key, out.value, plan.post,
                                                     stream);
     else
+#endif
         launch_gdn_projected_conv_snapshot(projected, conv, state, valid, destination, out.query,
                                            out.key, out.value, stream);
 }
@@ -103,6 +115,7 @@ void launch_record(const Tensor& x, const WeightOperands& weights, const Tensor&
                    ConstStateFieldView state, const Tensor& valid, GdnConvOutputs out,
                    Tensor& record, Batch batch, ConvPlan plan, const Scratch& scratch,
                    cudaStream_t stream) {
+#if !NINFER_TARGET_V100
     const auto& w = *weights.first;
     switch (plan.kernel) {
     case ConvKernel::Q4Q5Fused:
@@ -140,14 +153,17 @@ void launch_record(const Tensor& x, const WeightOperands& weights, const Tensor&
     case ConvKernel::Materialized:
         break;
     }
+#endif
     const Tensor flat_x = x.view({weights.geometry.input_rows, batch.columns()});
     const ProjectedOutputs projected{record.view({weights.geometry.channels(), batch.columns()}),
                                      out.z.view({weights.geometry.value_rows, batch.columns()})};
     launch_projection(flat_x, weights, projected, plan.projection, scratch, stream);
+#if !NINFER_TARGET_V100
     if (plan.post != ProjectedConvKernel::Sequential)
         launch_gdn_projected_conv_parallel_record(record, conv, state, valid, out.query, out.key,
                                                   out.value, plan.post, stream);
     else
+#endif
         launch_gdn_projected_conv_record(record, conv, state, valid, out.query, out.key, out.value,
                                          stream);
 }

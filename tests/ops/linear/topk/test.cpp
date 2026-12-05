@@ -469,7 +469,7 @@ int run_profile(const Profile& profile, DeviceBuffer& hidden, const std::vector<
     return failures;
 }
 
-#if NINFER_TARGET_RTX5090 || NINFER_TARGET_SPARK
+#if NINFER_TARGET_RTX5090 || NINFER_TARGET_SPARK || NINFER_TARGET_V100
 constexpr int kFull2048Width        = 2048;
 constexpr int kFull2048GraphColumns = 2051;
 constexpr std::array kFull2048Columns{
@@ -678,7 +678,7 @@ void add_topk_keys_cases(ninfer::test::linear_suite::Suite&);
 int main(int argc, char** argv) {
     linear_suite::Suite suite;
     add_topk_keys_cases(suite);
-#if NINFER_TARGET_RTX5090 || NINFER_TARGET_SPARK
+#if NINFER_TARGET_RTX5090 || NINFER_TARGET_SPARK || NINFER_TARGET_V100
     for (const auto qtype : {QType::FP8_E4M3FN_ROW_BF16, QType::Q4_G64_FP16}) {
         std::vector<linear_suite::Case> cases;
         for (int columns : kFull2048Columns) {
@@ -692,6 +692,9 @@ int main(int argc, char** argv) {
         suite.add(std::move(cases),
                   [qtype](auto selected, auto) { return run_full2048(qtype, selected); });
     }
+#endif
+#if NINFER_TARGET_V100
+    return suite.main(argc, argv);
 #endif
     const Profile profiles[]{
         {.qtype       = QType::Q8_G32_FP16,

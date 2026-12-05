@@ -1,6 +1,8 @@
 #include "ops/softmax_attention/sliding_window/plan.h"
 #include "core/platform.h"
 
+#include "core/platform.h"
+
 #include <algorithm>
 #include <limits>
 #include <stdexcept>
@@ -12,6 +14,13 @@ void validate_extent(ContextBucket bucket, int batch, int tokens, const char* op
     ContextBucketRange{bucket}.validate(ContextBucket::M1, op);
     if (tokens < 1 || tokens > 16 || batch < 1)
         throw std::invalid_argument(std::string(op) + ": T must be 1..16 and B must be positive");
+}
+
+// The Volta warp processes the complete visible window in one launch and needs no scratch.
+SlidingWindowLaunchShape direct_plan(AttentionHeadGeometry geometry, int tokens,
+                                     std::uint32_t window) {
+    return {geometry, tokens, 1, 1, std::numeric_limits<std::int32_t>::max(),
+            static_cast<int>(window)};
 }
 
 } // namespace
@@ -28,6 +37,7 @@ SlidingWindowLaunchShape select_sliding_window_attention_plan(AttentionHeadGeome
     if (geometry.head_dim != 128 || (!full && !half))
         throw std::invalid_argument("sliding_window_attention: unsupported head/window profile");
     validate_extent(bucket, batch, tokens, op);
+    if constexpr (NINFER_TARGET_V100) return direct_plan(geometry, tokens, window);
     // Keep enough independent KV-head CTAs for small batches, but limit repeated Q loads,
     // FP32 partial writes and merge traffic as the batch/query block grows.
     const bool one_reduce_warp =
@@ -72,6 +82,7 @@ select_causal_sliding_window_attention_plan(AttentionHeadGeometry geometry, std:
         throw std::invalid_argument(
             "causal_sliding_window_attention: unsupported head/window profile");
     validate_extent(bucket, batch, tokens, "causal_sliding_window_attention");
+    if constexpr (NINFER_TARGET_V100) return {direct_plan(geometry, tokens, window), 0};
 
     // 16-key tiles shorten the work per split for thin query blocks.
     // At B=1, T=8 they also expose two query CTAs per KV head. The larger tile
@@ -119,6 +130,8 @@ select_block_sliding_window_attention_plan(AttentionHeadGeometry geometry, std::
         throw std::invalid_argument(
             "block_sliding_window_attention: unsupported head/window profile");
     validate_extent(bucket, batch, tokens, "block_sliding_window_attention");
+    if constexpr (NINFER_TARGET_V100)
+        return {direct_plan(geometry, tokens, window), Group3Schedule::Standard};
 
     const auto target_splits = (32 + std::int64_t(batch) - 1) / batch;
     int splits               = static_cast<int>(std::min<std::int64_t>(16, target_splits));

@@ -15,11 +15,7 @@ void validate_profile(KvCacheStorage storage, int query_heads, int kv_heads, int
                       int hi, int sms) {
     constexpr ViewValidation v{"qsa_sparse_gqa"};
     v.require(is_registered_head_geometry({query_heads, kv_heads}), "query/KV heads");
-    v.require(
-        storage == KvCacheStorage::BFloat16 || storage == KvCacheStorage::Fp8E4m3fnGroup128Ue8m0 ||
-            storage == KvCacheStorage::Int8Group64 || storage == KvCacheStorage::Nvfp4Group16 ||
-            storage == KvCacheStorage::Fp8KeyNvfp4Value,
-        "cache storage");
+    v.require(supports_qsa_cache(storage), "cache storage");
     v.require(lo > 0 && hi >= lo && batch >= 1, "T/B interval");
     v.require(sms > 0, "SM count");
 }

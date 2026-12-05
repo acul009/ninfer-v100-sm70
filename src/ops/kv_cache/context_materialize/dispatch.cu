@@ -124,20 +124,9 @@ constexpr std::array kQ8H2048{
 
 namespace ninfer::ops::detail {
 
-ContextKVMaterializeSchedule
-context_kv_materialize_schedule(const ContextKVMaterializeProfile& profile) {
-    using namespace context_kv;
-    if (profile.head_dim == kHeadDim && profile.capacity == kCapacity && profile.epsilon > 0 &&
-        std::isfinite(profile.epsilon) && profile.theta > 0 && std::isfinite(profile.theta)) {
-        if (profile.weight_type == QType::Q8_G32_FP16) {
-            if (profile.hidden_size == 5120 && profile.kv_heads == 8) return kQ8H5120;
-            if (profile.hidden_size == 2048 && profile.kv_heads == 2) return kQ8H2048;
-        }
-        if (profile.weight_type == QType::BF16 && profile.hidden_size == 4096 &&
-            profile.kv_heads == 4)
-            return bf16_context_kv_materialize_schedule();
-    }
-    throw std::invalid_argument("context_kv_materialize: unsupported mathematical profile");
+ContextKVMaterializeSchedule q8_context_kv_materialize_schedule(int hidden_size) {
+    if (hidden_size == 5120) return context_kv::kQ8H5120;
+    return context_kv::kQ8H2048;
 }
 
 } // namespace ninfer::ops::detail

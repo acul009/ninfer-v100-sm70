@@ -558,6 +558,11 @@ inline Result bench_loop_prepared(const launch_fn& prepare, const launch_fn& lau
 }
 
 inline void print_result(const char* tag, const Result& r) {
+    if (!std::isfinite(kRoofline.memory_gbs)) {
+        std::printf("%-32s median=%8.2f us  min=%8.2f us  p95=%8.2f us  %8.1f GB/s\n", tag,
+                    r.median_us, r.min_us, r.p95_us, r.gbs);
+        return;
+    }
     std::printf(
         "%-32s median=%8.2f us  min=%8.2f us  p95=%8.2f us  %8.1f GB/s  (%.1f%% of %.0f GB/s "
         "roofline)\n",

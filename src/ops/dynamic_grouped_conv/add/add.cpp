@@ -1,6 +1,6 @@
 #include "ninfer/ops/dynamic_grouped_conv.h"
-#include "ops/dynamic_grouped_conv/add/launch.h"
 #include "core/platform.h"
+#include "ops/dynamic_grouped_conv/add/launch.h"
 
 namespace ninfer::ops::detail::dynamic_grouped_conv::add {
 namespace {
@@ -12,6 +12,8 @@ Plan select_plan(int hidden, [[maybe_unused]] int input_rows, int width, int bat
     if (hidden == 2048 && ((columns > 64 && columns <= 128) || columns > 192))
         return {Projection::SparkTma, 0, std::size_t(hidden) * columns * sizeof(std::uint16_t)};
 #endif
+    if constexpr (NINFER_TARGET_V100)
+        return {Projection::Simt, 0, std::size_t(hidden) * columns * sizeof(std::uint16_t)};
     return {columns <= 88 ? Projection::TiledMma : Projection::MmaK128, (columns - 1) / 8,
             std::size_t(hidden) * columns * sizeof(std::uint16_t)};
 }

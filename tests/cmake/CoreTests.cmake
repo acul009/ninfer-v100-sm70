@@ -93,6 +93,10 @@ ninfer_add_test(ninfer_expert_cache_test
   LIBRARIES ninfer_core)
 set_tests_properties(ninfer_expert_cache_test PROPERTIES TIMEOUT 60)
 
+set(ninfer_batch_copy_symbol)
+if(CUDAToolkit_VERSION VERSION_GREATER_EQUAL 13)
+  set(ninfer_batch_copy_symbol cudaMemcpyBatchAsync)
+endif()
 ninfer_test_interpose(ninfer_expert_cache_test
-  cudaEventRecord cudaMemcpyAsync cudaMemcpyBatchAsync cudaStreamSynchronize cudaStreamWaitEvent
+  cudaEventRecord cudaMemcpyAsync ${ninfer_batch_copy_symbol} cudaStreamSynchronize cudaStreamWaitEvent
   cudaFree cudaFreeHost)

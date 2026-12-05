@@ -1,10 +1,14 @@
 #pragma once
 
 #include "ninfer/types.h"
+#include "core/platform.h"
+#include "ops/common/numeric/convert.cuh"
+#if !NINFER_TARGET_V100
 #include "ops/kv_cache/kernels/fp8.cuh"
 #include "ops/kv_cache/kernels/hadamard.cuh"
 #include "ops/common/quant/integer.cuh"
 #include "ops/common/quant/nvfp4.cuh"
+#endif
 #include "ops/softmax_attention/qsa/prepare/norm_rope.cuh"
 #include "ops/softmax_attention/qsa/prepare/arguments.cuh"
 
@@ -13,6 +17,7 @@ namespace ninfer::ops::detail::qsa {
 template <KvCacheStorage Storage>
 inline constexpr auto kPrepareCacheProfile = kv_cache_profile_info(Storage);
 
+#if !NINFER_TARGET_V100
 __device__ __forceinline__ void store_int8(const float (&values)[8], std::uint8_t* data,
                                            std::uint8_t* scales, int lane) {
     auto* codes      = reinterpret_cast<std::int8_t*>(data);
@@ -69,6 +74,8 @@ __device__ __forceinline__ void store_quantized(const float (&values)[8], std::u
     }
 }
 
+#endif
+
 template <KvCacheStorage Storage, int KvHeads>
 __device__ __forceinline__ void prepare_kv(const PrepareArguments& a, int head, int t, int b,
                                            int lane, float2 sc, float* scratch = nullptr) {
@@ -86,7 +93,9 @@ __device__ __forceinline__ void prepare_kv(const PrepareArguments& a, int head, 
         for (int j = 0; j < 8; ++j)
             reinterpret_cast<__half*>(value)[lane + 32 * j] =
                 __float2half_rn(__bfloat162float(raw_value[lane + 32 * j]));
-    } else {
+    }
+#if !NINFER_TARGET_V100
+    else {
         float values[8];
 #pragma unroll
         for (int j = 0; j < 8; ++j) values[j] = __bfloat162float(raw_key[lane + 32 * j]);
@@ -104,8 +113,10 @@ __device__ __forceinline__ void prepare_kv(const PrepareArguments& a, int head, 
         store_quantized<value_storage>(values, value, a.value_scales.at(p % 64, head, page), lane,
                                        scratch);
     }
+#endif
 }
 
+#if !NINFER_TARGET_V100
 __device__ __forceinline__ void store_int8_contiguous(const float (&values)[8], std::uint8_t* codes,
                                                       std::uint8_t* scales, int lane) {
     float maximum = 0;
@@ -171,6 +182,8 @@ __device__ __forceinline__ void store_quantized_contiguous(const float (&values)
     }
 }
 
+#endif
+
 // Natural cache alignment is two bytes, while the common packed row admits a 16-byte store.
 template <bool Half>
 __device__ __forceinline__ void store_16bit_contiguous(const float (&values)[8],
@@ -210,11 +223,14 @@ __device__ __forceinline__ void prepare_kv_vector(const PrepareArguments& a, int
         vector_norm_rotate<256, false>(key, a.wk, a.epsilon, coefficients, lane, x);
     if constexpr (Storage == KvCacheStorage::BFloat16) {
         store_16bit_contiguous<false>(x, a.keys.at(p % 64, head, page), lane);
-    } else {
+    }
+#if !NINFER_TARGET_V100
+    else {
         kv::normalized_hadamard_d256_contiguous_inplace(x, lane);
         store_quantized_contiguous<kPrepareCacheProfile<Storage>.key>(
             x, a.keys.at(p % 64, head, page), a.key_scales.at(p % 64, head, page), lane);
     }
+#endif
     const auto v = reinterpret_cast<const uint4*>(value)[lane];
     const unsigned words[4]{v.x, v.y, v.z, v.w};
 #pragma unroll
@@ -222,12 +238,14 @@ __device__ __forceinline__ void prepare_kv_vector(const PrepareArguments& a, int
         x[j] = __uint_as_float(((words[j / 2] >> (16 * (j % 2))) & 0xffff) << 16);
     if constexpr (Storage == KvCacheStorage::BFloat16)
         store_16bit_contiguous<true>(x, a.values.at(p % 64, head, page), lane);
+#if !NINFER_TARGET_V100
     else {
         if constexpr (kPrepareCacheProfile<Storage>.value == KvCacheVectorFormat::Nvfp4Group16Ue4m3)
             kv::normalized_hadamard_d256_contiguous_inplace(x, lane);
         store_quantized_contiguous<kPrepareCacheProfile<Storage>.value>(
             x, a.values.at(p % 64, head, page), a.value_scales.at(p % 64, head, page), lane);
     }
+#endif
 }
 
 } // namespace ninfer::ops::detail::qsa

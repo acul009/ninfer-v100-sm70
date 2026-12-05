@@ -1,6 +1,7 @@
 #include "ops/common/host/operands.h"
 #include "ninfer/ops/gated_delta_net.h"
 #include "core/device.h"
+#include "core/platform.h"
 #include "ops/linear_attention/gated_delta_net/recurrence/chunked/launch.h"
 #include "ops/linear_attention/gated_delta_net/recurrence/plan.h"
 #include "ops/linear_attention/gated_delta_net/recurrence/launch.h"
@@ -197,6 +198,7 @@ std::size_t gated_delta_net_workspace_capacity_bytes(std::int32_t qk_heads,
         max_tokens < min_tokens) {
         throw std::invalid_argument("gated_delta_net workspace: invalid profile or interval");
     }
+    if constexpr (NINFER_TARGET_V100) return 0;
     return detail::gated_delta_net::recurrence_workspace_layout(qk_heads, value_heads, max_tokens)
         .total_bytes;
 }
@@ -239,6 +241,10 @@ void execute(const Tensor& q, const Tensor& k, const Tensor& v, const Tensor& g,
              float scale, bool normalize_qk, MemoryArena& ws, const Tensor& ssm_state_in,
              Tensor& ssm_state_out, Tensor& out, CudaExecutionView execution,
              const std::int64_t* source_offset, const std::int64_t* destination_offset) {
+#if NINFER_TARGET_V100
+    gdn::launch_recurrent_inout(q, k, v, g, beta, scale, normalize_qk, ssm_state_in, ssm_state_out,
+                                out, execution.stream(), source_offset, destination_offset);
+#else
     const auto plan = detail::gated_delta_net::select_recurrence_plan(
         q.ne[1], v.ne[1], q.ne[2], execution.multiprocessor_count());
     if (plan.route == detail::gated_delta_net::RecurrenceRoute::Recurrent) {
@@ -256,8 +262,10 @@ void execute(const Tensor& q, const Tensor& k, const Tensor& v, const Tensor& g,
                                        source_offset, destination_offset);
     chunked::launch_prepare(args, qk, control, normalize_qk, execution.stream());
     chunked::launch_recurrence(args, qk, control, plan.value_tile, execution.stream());
+#endif
 }
 
+#if !NINFER_TARGET_V100
 template <class Visit>
 void for_each_chunk_window(const RaggedSequenceView& seq, gdn::RaggedSegments segments,
                            int first_chunked, int cap, Visit&& visit) {
@@ -312,6 +320,7 @@ void launch_chunk_window(const gdn::RecurrenceOperands& args, const RaggedSequen
         chunked::launch_recurrence_ragged(args, window, qk, control, tile, stream);
     }
 }
+#endif
 } // namespace
 
 std::size_t gated_delta_net_ragged_workspace_capacity_bytes(int qk_heads, int value_heads,
@@ -322,6 +331,7 @@ std::size_t gated_delta_net_ragged_workspace_capacity_bytes(int qk_heads, int va
     if (!gdn::are_head_counts_valid(qk_heads, value_heads)) {
         throw std::invalid_argument("gated_delta_net workspace: invalid head counts");
     }
+    if constexpr (NINFER_TARGET_V100) return 0;
     return gdn::ragged_workspace_capacity(qk_heads, value_heads, max_tokens, min_segments,
                                           max_segments);
 }
@@ -376,6 +386,12 @@ void gated_delta_net(const Tensor& q, const Tensor& k, const Tensor& v, const Te
     const auto* dst_offsets =
         static_cast<const std::int64_t*>(destination.records.byte_offsets.data);
     const int segments = seq.num_seqs();
+#if NINFER_TARGET_V100
+    const auto args = make_operands(q, k, v, g, beta, scale, src, dst, out, src_offsets, dst_offsets);
+    const gdn::RaggedSegments rows{static_cast<const int*>(seq.cu_seqlens.data),
+                                   static_cast<const int*>(seq.seq_lengths.data), segments};
+    gdn::launch_recurrent_ragged(args, rows, normalize_qk, 0, nullptr, execution.stream());
+#else
     if (segments == 1) {
         const auto bytes = gdn::recurrence_workspace_layout(geometry.qk_heads, h, n).total_bytes;
         if (bytes) {
@@ -463,6 +479,7 @@ void gated_delta_net(const Tensor& q, const Tensor& k, const Tensor& v, const Te
     }
     if (has_short && !packed.device_index)
         gdn::launch_recurrent_ragged(args, packed.segments, normalize_qk, first, nullptr, stream);
+#endif
 }
 
 } // namespace ninfer::ops

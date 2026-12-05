@@ -1,3 +1,11 @@
+if(NINFER_TARGET STREQUAL "v100")
+  ninfer_add_op_test(ninfer_moe_nvfp4_test
+    PROCESSORS 2 COST 75
+    SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_nvfp4_h2048.cpp"
+    LIBRARIES ninfer_ops)
+  return()
+endif()
+
 ninfer_add_op_test(ninfer_moe_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/main.cpp"
           "${CMAKE_CURRENT_LIST_DIR}/test_weights.cpp"

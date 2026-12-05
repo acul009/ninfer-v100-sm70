@@ -13,7 +13,7 @@ inline constexpr int kSparseGqaSlab              = 1 << 24;
 inline constexpr int kSparseGqaPackedSkewQueries = 32;
 
 std::int64_t sparse_gqa_direct_queries(HeadCounts heads, int sms);
-enum class SparseGqaInstance { Mma, FullPrefix, Grouped, BlockUnion };
+enum class SparseGqaInstance { Mma, FullPrefix, Grouped, BlockUnion, Simt };
 
 struct SparseGqaPlan {
     int key_rows, splits;

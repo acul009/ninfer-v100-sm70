@@ -7,7 +7,9 @@ ninfer_add_op_test(ninfer_sampling_test
           "${CMAKE_CURRENT_LIST_DIR}/gathered_selector.cpp"
   LIBRARIES ninfer_ops)
 
-ninfer_add_op_test(ninfer_markov_head_test
-  SOURCES "${CMAKE_CURRENT_LIST_DIR}/markov_head.cpp"
-          "${CMAKE_CURRENT_LIST_DIR}/markov_head_fixture.cu"
-  LIBRARIES ninfer_ops)
+if(NOT NINFER_TARGET STREQUAL "v100")
+  ninfer_add_op_test(ninfer_markov_head_test
+    SOURCES "${CMAKE_CURRENT_LIST_DIR}/markov_head.cpp"
+            "${CMAKE_CURRENT_LIST_DIR}/markov_head_fixture.cu"
+    LIBRARIES ninfer_ops)
+endif()

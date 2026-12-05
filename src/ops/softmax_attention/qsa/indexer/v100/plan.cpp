@@ -1,0 +1,22 @@
+#include "ops/softmax_attention/qsa/indexer/plan.h"
+
+namespace ninfer::ops::detail::qsa {
+
+int indexer_workspace_breakpoint(int, ContextBucket) { return 0; }
+
+IndexerPlan select_indexer_plan(int tokens, int batch, ContextBucket bucket) {
+    const int width = std::min(tokens, std::max(1, kIndexerMaxWindowQueries / batch));
+    const int cols  = context_bucket_tokens(bucket) / 4;
+    const int parts =
+        cols <= kIndexerSelected ? 0 : (cols + kIndexerPartition - 1) / kIndexerPartition;
+    return {width, width * batch, cols, parts, batch, false, 3};
+}
+
+IndexerWindowPlan select_indexer_window(IndexerPlan plan, int width, int batch, int sms, bool,
+                                        int) {
+    const auto slots = std::int64_t(width) * batch;
+    return {1, indexer_workers(8, sms, slots * (plan.columns / 4)), indexer_workers(4, sms, slots),
+            1, IndexerScore::Simt32};
+}
+
+} // namespace ninfer::ops::detail::qsa

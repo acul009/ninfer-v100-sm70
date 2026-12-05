@@ -1,4 +1,5 @@
 #include "product/config/schema.h"
+#include "core/platform.h"
 
 #include "product/speculative_options.h"
 
@@ -605,7 +606,8 @@ LaunchOptions default_launch_options(EntryPoint entry) {
     LaunchOptions options;
     if (entry == EntryPoint::Perplexity) {
         options.engine.purpose  = EnginePurpose::CausalScoring;
-        options.engine.kv_cache = KvCacheStorage::Fp8E4m3fnGroup128Ue8m0;
+        if constexpr (!NINFER_TARGET_V100)
+            options.engine.kv_cache = KvCacheStorage::Fp8E4m3fnGroup128Ue8m0;
     }
     if (entry != EntryPoint::Serve) {
         if (entry == EntryPoint::Cli) {
