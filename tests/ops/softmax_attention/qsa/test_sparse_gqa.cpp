@@ -719,8 +719,7 @@ int graph_update(DeviceContext& device, int tokens, int batch,
 }
 
 int graph_patch(DeviceContext& device, KvCacheStorage storage, int kv_heads, bool padded,
-                int query_heads = 0, int short_tokens = 0) {
-    constexpr int batch  = 4;
+                int query_heads = 0, int short_tokens = 0, int batch = 4) {
     const int tokens     = short_tokens ? short_tokens : query_heads == 16 ? 16 : 4;
     const int history    = query_heads == 16 ? 8192 : 256;
     const auto execution = device.execution_view();
@@ -803,6 +802,66 @@ int check_capacity(KvCacheStorage storage, int heads, int kv_heads, int batch, i
     return maximum != ops::qsa_sparse_gqa_workspace_capacity_bytes(storage, heads, kv_heads, range,
                                                                    batch, 1, hi, sms);
 }
+
+#if NINFER_TARGET_V100
+int verify_small_query_replay(DeviceContext& device, int tokens, int heads, int kv_heads) {
+    constexpr auto storage = KvCacheStorage::BFloat16;
+    constexpr auto bucket = ContextBucket::K32;
+    const auto execution = device.execution_view();
+    const int sms = execution.multiprocessor_count();
+    Fixture f(tokens, 1, 2051, true, storage, false, heads, kv_heads);
+    f.bucket = bucket;
+    f.reset(0, 512, 3.0F);
+    const auto bytes = ops::qsa_sparse_gqa_workspace_capacity_bytes(
+        storage, heads, kv_heads, bucket, 1, tokens, tokens, sms);
+    GuardedDeviceBuffer scratch(std::max<std::size_t>(bytes, 256));
+    if (bytes) {
+        MemoryArena short_arena(scratch.span().subspan(0, bytes - 1));
+        try {
+            f.launch(short_arena, execution);
+            std::cerr << "sparse GQA accepted short workspace\n";
+            return 1;
+        } catch (const std::bad_alloc&) {}
+        if (short_arena.used()) return 1;
+    }
+    MemoryArena arena(bytes ? scratch.span().subspan(0, bytes) : MemorySpan{nullptr, 0, device.device()});
+    DecodeGraphDefinition definition;
+    definition.capture(device.stream(), [&] { f.launch(arena, execution); });
+    DecodeGraphExecutable graph;
+    graph.instantiate(definition);
+    int failures = 0;
+    for (int step = 0; step < 5; ++step) {
+        // The same captured geometry sees 2K+ selected rows, two uniform-score rows,
+        // zero rows, a partial four-token block, and then the original full selection.
+        f.history = step == 1 ? 2 : step == 3 ? 65 : 2051;
+        f.reset(step == 2 ? 2 : 0, step == 1 || step == 3 ? 0 : 512, 3.0F);
+        if (step == 1) {
+            std::fill(f.qhost.begin(), f.qhost.end(), f32_to_bf16(0.0F));
+            std::fill(f.ghost.begin(), f.ghost.end(), f32_to_bf16(0.0F));
+            const int page = f.tables[f.selectors[0] * f.table_stride];
+            for (int h = 0; h < kv_heads; ++h) {
+                for (int row = 0; row < 2; ++row) {
+                    const auto off = f.values.offset(0, h, row, page);
+                    std::fill_n(f.values.host.data() + off, 256, ninfer::test::qsa::sparse::half(row ? 6.0F : 2.0F));
+                }
+            }
+            f.upload();
+        }
+        graph.launch(device.stream());
+        device.synchronize();
+        failures += verify(f, "small query replay phase " + std::to_string(step));
+        failures += scratch.verify_guards("small query replay");
+        if (step == 1) {
+            // The final live query sees both equally scored values: (2 + 6) / 2 * sigmoid(0).
+            const auto words = from_device<std::uint16_t>(f.out.data(), f.qhost.size());
+            const int begin = (std::min(tokens, 2) - 1) * heads * 256;
+            for (int i = begin; i < begin + heads * 256; ++i)
+                if (words[i] != f32_to_bf16(2.0F)) return 1;
+        }
+    }
+    return failures + (arena.used() != 0 || arena.peak_used() != bytes);
+}
+#endif
 
 template <class F>
 int rejects(F&& call) {
@@ -1280,6 +1339,29 @@ void add_four_head_storage_cases(OpSuite& suite, KvCacheStorage storage) {
 int main(int argc, char** argv) {
     OpSuite suite;
 #if NINFER_TARGET_V100
+    for (const auto [qh, kh] : {std::pair{16, 2}, std::pair{24, 4}}) {
+        const auto label = "sparse_gqa/bf16/qwen4/small_query/h" + std::to_string(qh);
+        for (int t : {1, 2, 4}) {
+            suite.add(label + "/replay_t" + std::to_string(t),
+                      [=] { return verify_small_query_replay(cuda_environment().context, t, qh, kh); },
+                      {{"format", "bf16"}, {"suite", "qwen4"}});
+        }
+        suite.add(label + "/capacity", [=] {
+            return check_capacity(KvCacheStorage::BFloat16, qh, kh, 1, 128,
+                                  cuda_environment().context.execution_view().multiprocessor_count());
+        }, {{"format", "bf16"}, {"suite", "qwen4"}});
+    }
+    for (const std::vector<int> lengths : {std::vector{2}, std::vector{1, 2}}) {
+        suite.add("sparse_gqa/bf16/qwen4/small_query/ragged_" + std::to_string(lengths.size()),
+                  [=] {
+                      return ragged_sparse(KvCacheStorage::BFloat16, lengths, 2, true, false,
+                                           true, ContextBucket::K32, 16);
+                  },
+                  {{"format", "bf16"}, {"suite", "qwen4"}});
+    }
+    suite.add("sparse_gqa/bf16/qwen4/small_query/bucket_patch", [] {
+        return graph_patch(cuda_environment().context, KvCacheStorage::BFloat16, 2, true, 16, 2, 1);
+    }, {{"format", "bf16"}, {"suite", "qwen4"}});
     suite.add("sparse_gqa/bf16/qwen4/long_verify_h16_2",
               [] {
                   return run(cuda_environment().context, 2, 1, 32771, false, 512, 1.8F, true,
