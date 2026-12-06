@@ -1,14 +1,14 @@
 #pragma once
 
-#include "ops/common/quant/fp8.cuh"
+#include "ops/linear/v100/dot.cuh"
 #include "ops/linear/v100/projection.h"
 
 namespace ninfer::ops::detail::volta {
 
 // Dispatch only complete tiles with naturally aligned vector loads.
-template <class Launch>
+template <bool IncludePrefill = false, class Launch>
 bool dispatch_fp8_token_tile(const Tensor& x, const Weight& w, Launch launch) {
-    if (x.ne[1] < 2 || x.ne[1] > 8 || w.qtype != QType::FP8_E4M3FN_ROW_BF16 || w.k % 4 ||
+    if (w.qtype != QType::FP8_E4M3FN_ROW_BF16 || w.k % 4 ||
         reinterpret_cast<std::uintptr_t>(w.qdata) % 4 ||
         reinterpret_cast<std::uintptr_t>(x.data) % 8)
         return false;
@@ -20,6 +20,9 @@ bool dispatch_fp8_token_tile(const Tensor& x, const Weight& w, Launch launch) {
     case 6:
         launch.template operator()<3>();
         break;
+    case 128:
+        if constexpr (!IncludePrefill) return false;
+        [[fallthrough]];
     case 4:
     case 8:
         launch.template operator()<4>();
@@ -44,9 +47,7 @@ __device__ __forceinline__ void fp8_tile_dot(const __nv_bfloat16* input, const s
     for (std::int64_t k = (threadIdx.x % 32) * 4; k < columns; k += 128) {
         const unsigned packed = common::load_vec<unsigned>(codes + k);
         float weights[4];
-#pragma unroll
-        for (int i = 0; i < 4; ++i)
-            weights[i] = common::decode_e4m3(static_cast<std::uint8_t>(packed >> (8 * i)));
+        decode_fp8_quad(packed, weights);
 #pragma unroll
         for (int t = 0; t < Tokens; ++t) {
             const uint2 a = common::load_vec<uint2>(input + std::int64_t(t) * columns + k);

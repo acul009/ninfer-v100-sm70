@@ -1280,6 +1280,12 @@ void add_four_head_storage_cases(OpSuite& suite, KvCacheStorage storage) {
 int main(int argc, char** argv) {
     OpSuite suite;
 #if NINFER_TARGET_V100
+    suite.add("sparse_gqa/bf16/qwen4/long_verify_h16_2",
+              [] {
+                  return run(cuda_environment().context, 2, 1, 32771, false, 512, 1.8F, true,
+                             KvCacheStorage::BFloat16, 2, 16, false, 2);
+              },
+              {{"format", "bf16"}, {"suite", "qwen4"}});
     for (const auto [qh, kh] : {std::pair{16, 2}, std::pair{24, 4}}) {
         suite.add("sparse_gqa/bf16/qwen4/h" + std::to_string(qh) + "_" + std::to_string(kh),
                   [=] {
