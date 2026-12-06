@@ -2,6 +2,23 @@
 #include "ops/common/quant/fp8.cuh"
 
 namespace ninfer::ops::detail::volta {
+// Convert four native-layout E4M3FN codes together. Each byte contributes the
+// high and low bytes of an FP16 encoding scaled by 2^-8; PRMT interleaves them.
+__device__ __forceinline__ void decode_fp8_quad(unsigned codes, float (&values)[4]) {
+    const unsigned magnitude = codes & 0x7f7f7f7fu;
+    // Adding one sets bit 7 only for the reserved magnitudes, without byte carries.
+    const unsigned nan      = (magnitude + 0x01010101u) & 0x80808080u;
+    const unsigned high     = ((magnitude & 0x7e7e7e7eu) >> 1) | (codes & 0x80808080u);
+    const unsigned nan_high = high ^ (nan >> 1) ^ (nan >> 7);
+    const unsigned low      = ((codes << 7) & 0x80808080u) ^ nan;
+#pragma unroll
+    for (int pair = 0; pair < 2; ++pair) {
+        const unsigned bits  = __byte_perm(low, nan_high, pair == 0 ? 0x5140 : 0x7362);
+        values[2 * pair]     = __half2float(__ushort_as_half(bits)) * 256.0f;
+        values[2 * pair + 1] = __half2float(__ushort_as_half(bits >> 16)) * 256.0f;
+    }
+}
+
 template <bool Fp8>
 __device__ __forceinline__ float dot(const __nv_bfloat16* input, const void* weights,
                                      const __nv_bfloat16* scales, std::int64_t row, int columns) {
@@ -14,13 +31,13 @@ __device__ __forceinline__ float dot(const __nv_bfloat16* input, const void* wei
         for (std::int64_t k = lane * 4; k < columns; k += 32 * 4) {
             const unsigned packed   = common::load_vec<unsigned>(codes + k);
             const uint2 activations = common::load_vec<uint2>(input + k);
+            float decoded[4];
+            decode_fp8_quad(packed, decoded);
 #pragma unroll
             for (int pair = 0; pair < 2; ++pair) {
                 const unsigned activation = pair == 0 ? activations.x : activations.y;
-                const auto lo             = static_cast<std::uint8_t>(packed >> (16 * pair));
-                const auto hi             = static_cast<std::uint8_t>(packed >> (16 * pair + 8));
-                total = fmaf(common::decode_e4m3(lo), __uint_as_float(activation << 16), total);
-                odd = fmaf(common::decode_e4m3(hi), __uint_as_float(activation & 0xffff0000u), odd);
+                total = fmaf(decoded[2 * pair], __uint_as_float(activation << 16), total);
+                odd   = fmaf(decoded[2 * pair + 1], __uint_as_float(activation & 0xffff0000u), odd);
             }
         }
         total += odd;

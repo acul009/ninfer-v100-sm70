@@ -58,6 +58,32 @@ int main(int argc, char** argv) {
         linear_swiglu::add_profile(suite, {type, 1024, 2048, 512, 971U, Policy::A16Only}, tokens,
                                    graph);
     }
+    // FP8 prefill spans 32 independent four-token blocks; its neighbours use the row kernel.
+    const std::array<linear::Invocation, 3> prefill_calls{{
+        {127}, {128, linear::CallForm::Policy, Policy::A16Only, true}, {129}}};
+    linear::add_shape(suite, fp8, linear::ActivationRecipe::Hashed, linear_weights::make_fp8_weight,
+                      {64, 256, 2003U, linear::Comparison::Full, true, prefill_calls});
+    const std::array<linear::Invocation, 1> prefill{{{128}}};
+    linear::add_shape(suite, fp8, linear::ActivationRecipe::Hashed, linear_weights::make_fp8_weight,
+                      {2048, 2048, 2011U, linear::Comparison::Sampled, true, prefill});
+
+    linear_split::Profile prefill_split{256, {{fp8, 96, 2017U}}, {32, 64}, {{0, 32}, {32, 64}},
+                                        {1.0 / 256, 1.0 / 256, 2.0 / 256}};
+    prefill_split.bias = true;
+    linear_split::add_profile(suite, prefill_split,
+                              {{.t = 128, .graph = true, .input_seed = 2027U,
+                                .changed_seed = 2029U, .full_rows = true}});
+    const std::array<linear_add::Invocation, 1> prefill_add{{
+        {128, Policy::A16Only, linear_add::GraphReplay::OriginalNegative}}};
+    linear_add::add_cases(suite, fp8,
+                          {64, 256, 2039U, prefill_add, linear_add::FixturePattern::Hashed,
+                           linear_add::Samples::All, linear_add::Samples::All});
+    constexpr std::array prefill_tokens{128};
+    for (float limit : {0.0F, 1.0F}) {
+        linear_swiglu::add_profile(suite, {fp8, 128, 256, 64, 2053U, Policy::A16Only, limit},
+                                   prefill_tokens, prefill_tokens);
+    }
+
     // Qwen4-35B DFlash2 feature projection, Q/K/V parent, and fused gate/up.
     constexpr auto q8 = QType::Q8_G32_FP16;
     linear::add_shape(suite, q8, linear::ActivationRecipe::Hashed,

@@ -69,7 +69,7 @@ void project_rows(const Tensor& x, const Weight& w, int first_row, const Tensor&
             limit);
     };
     auto dispatch = [&]<ProjectionOutput Mode>() {
-        if (dispatch_fp8_token_tile(x, w, [&]<int Tokens>() {
+        if (dispatch_fp8_token_tile<true>(x, w, [&]<int Tokens>() {
                 const dim3 tile_grid(grid.x, x.ne[1] / Tokens);
                 project_token_tile<Tokens, Mode><<<tile_grid, warps * 32, 0, stream>>>(
                     static_cast<const __nv_bfloat16*>(x.data),
