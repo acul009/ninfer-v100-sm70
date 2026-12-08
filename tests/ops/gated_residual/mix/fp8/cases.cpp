@@ -14,7 +14,7 @@ void add_fp8_mix_cases(OpSuite& suite) {
         bool mixed = false;
     };
 
-#if NINFER_TARGET_RTX5090
+#if NINFER_TARGET_RTX5090 || NINFER_TARGET_V100
     constexpr std::pair<int, int> geometries[]{{5120, 640}, {2048, 256}};
 #else
     constexpr std::pair<int, int> geometries[]{{2048, 256}};

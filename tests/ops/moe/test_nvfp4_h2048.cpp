@@ -1,4 +1,3 @@
-#include "core/platform.h"
 #include "core/buffer.h"
 #include "core/platform.h"
 #include "ninfer/ops/moe.h"

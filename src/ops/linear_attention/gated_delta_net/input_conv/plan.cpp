@@ -15,9 +15,11 @@ ProjectionPlan select_projection_plan(const WeightProfile& weights, std::int32_t
 }
 
 ConvPlan select_conv_plan(const WeightProfile& weights, Batch batch) {
+#if !NINFER_TARGET_V100
     if (weights.format == Format::Fp8 &&
         weights.geometry.input_rows == gdn_fp8_n12288_k2048::kInputRows)
         return gdn_fp8_n12288_k2048::select_conv_plan(weights.policy, batch);
+#endif
     ConvPlan plan{select_projection_plan(weights, batch.columns())};
     if constexpr (NINFER_TARGET_V100) return plan;
     switch (weights.format) {
@@ -58,11 +60,13 @@ std::size_t convolution_capacity(const WeightProfile& weights, Publication publi
     // 2048-wide projection switches back to A16.
     for (int tokens = first; tokens <= std::min(last, 16); ++tokens)
         capacity = std::max(capacity, at(tokens));
+#if !NINFER_TARGET_V100
     if (batch == 1 && weights.format == Format::Fp8 && allows_a8(weights.policy) &&
         weights.geometry.input_rows == gdn_fp8_n12288_k2048::kInputRows) {
         const int boundary = std::min(last, gdn_fp8_n12288_k2048::early_a8_upper_bound());
         if (boundary >= first) capacity = std::max(capacity, at(boundary));
     }
+#endif
     if (last > 16) capacity = std::max(capacity, at(last));
     return capacity;
 }

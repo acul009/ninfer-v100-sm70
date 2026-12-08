@@ -554,6 +554,11 @@ std::string join_labels(const std::vector<std::string>& labels) {
 
 double registered_tensor_peak_tflops(const BenchPoint& point, const char*& profile,
                                      [[maybe_unused]] std::size_t workspace_bytes) {
+#if NINFER_TARGET_V100
+    // V100 projections use SIMT, regardless of permission to quantize activations.
+    profile = "";
+    return std::numeric_limits<double>::quiet_NaN();
+#else
 #if NINFER_TARGET_SPARK
     const bool fp8_gemv = point.qtype == QType::FP8_E4M3FN_ROW_BF16 && point.t == 1 &&
                           ((point.n == 2048 && (point.k == 2048 || point.k == 4096)) ||
@@ -778,6 +783,7 @@ double registered_tensor_peak_tflops(const BenchPoint& point, const char*& profi
     }
     profile = "";
     return std::numeric_limits<double>::quiet_NaN();
+#endif
 }
 
 Result make_result(const BenchPoint& point, const LinearBenchWeight& weight,
@@ -791,6 +797,7 @@ Result make_result(const BenchPoint& point, const LinearBenchWeight& weight,
     const std::uint64_t model_bytes = checked_add(
         checked_add(weight.model_weight_bytes(), x_bytes, "model bytes"), out_bytes, "model bytes");
     std::uint64_t scratch_traffic = 0;
+#if !NINFER_TARGET_V100
     if (point.qtype == QType::MXFP8) {
         const auto& route =
             ops::detail::select_mxfp8_linear_route(point.n, point.k, point.t, point.policy);
@@ -804,6 +811,7 @@ Result make_result(const BenchPoint& point, const LinearBenchWeight& weight,
             ops::detail::select_fp8_block_linear_route(point.n, point.k, point.t, point.policy)
                 .scratch_traffic_bytes;
     }
+#endif
     // Useful traffic is native weights, input and final output. Encoding/workspace
     // round trips remain a separate cost; they must not inflate effective bandwidth.
     const double useful_flops = 2.0 * static_cast<double>(point.n) * static_cast<double>(point.k) *

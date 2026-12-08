@@ -752,8 +752,12 @@ int main(int argc, char** argv) {
         const auto bytes = ops::qsa_indexer_workspace_capacity_bytes(all, 1, 1, 8192);
         const auto graph_bytes =
             ops::qsa_indexer_workspace_capacity_bytes(ContextBucket::M1, 1, 256, 256);
-        constexpr auto prefill_limit = (NINFER_TARGET_SPARK ? 160u : 64u) << 20;
-        return int(bytes < graph_bytes || graph_bytes > (64u << 20) || bytes > prefill_limit);
+        // V100 materializes FP32 scores and 512 packed candidates for each of
+        // 64 partitions and 256 patchable slots; it has no on-chip score route.
+        constexpr auto graph_limit = (NINFER_TARGET_V100 ? 320u : 64u) << 20;
+        constexpr auto prefill_limit =
+            (NINFER_TARGET_V100 ? 320u : NINFER_TARGET_SPARK ? 160u : 64u) << 20;
+        return int(bytes < graph_bytes || graph_bytes > graph_limit || bytes > prefill_limit);
     });
     suite.add("qsa_indexer/ragged/wide_mixed_window", [] {
         return ragged_indexer({128, 1801, 33}, 0, Pattern::Dyadic, ContextBucket::K8,

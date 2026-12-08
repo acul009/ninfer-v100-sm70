@@ -1,5 +1,4 @@
 #include "ops/softmax_attention/sliding_window/plan.h"
-#include "core/platform.h"
 
 #include "core/platform.h"
 

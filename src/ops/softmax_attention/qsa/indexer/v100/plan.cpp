@@ -5,11 +5,14 @@ namespace ninfer::ops::detail::qsa {
 int indexer_workspace_breakpoint(int, ContextBucket) { return 0; }
 
 IndexerPlan select_indexer_plan(int tokens, int batch, ContextBucket bucket) {
-    const int width = std::min(tokens, std::max(1, kIndexerMaxWindowQueries / batch));
+    const auto slots = std::int64_t(tokens) * batch;
+    const int capacity = slots <= kIndexerGraphPatchMaxSlots ? int(slots) : kIndexerMaxWindowQueries;
+    const int rows = batch;
+    const int width = std::min(tokens, std::max(1, capacity / rows));
     const int cols  = context_bucket_tokens(bucket) / 4;
     const int parts =
         cols <= kIndexerSelected ? 0 : (cols + kIndexerPartition - 1) / kIndexerPartition;
-    return {width, width * batch, cols, parts, batch, false, 3};
+    return {width, width * rows, cols, parts, rows, false, slots <= kIndexerGraphPatchMaxSlots ? 3 : 0};
 }
 
 IndexerWindowPlan select_indexer_window(IndexerPlan plan, int width, int batch, int sms, bool,
