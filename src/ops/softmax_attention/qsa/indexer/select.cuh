@@ -216,9 +216,17 @@ void launch_indexer_single_select(Arguments a, int workers, cudaStream_t stream,
         if (pad) indexer_idle_kernel<<<1, 1, 0, stream>>>();
 }
 
-template <int Bits, int Copies, int Partition = kIndexerPartition, class Arguments>
+template <int Bits, int Copies, int Partition = kIndexerPartition, int MaxPartitions = 16,
+          class Arguments>
 void launch_indexer_finish(Arguments a, cudaStream_t stream) {
     const int slots = a.width * a.batch;
+    if constexpr (MaxPartitions > 16) {
+        if (a.partitions > 16) {
+            indexer_finish_kernel<Partition, Bits, Copies, MaxPartitions>
+                <<<slots, 256, 0, stream>>>(a);
+            return;
+        }
+    }
     if (a.partitions <= 4)
         indexer_finish_kernel<Partition, Bits, Copies, 4><<<slots, 256, 0, stream>>>(a);
     else

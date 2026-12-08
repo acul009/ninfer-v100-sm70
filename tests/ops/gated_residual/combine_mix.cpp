@@ -104,7 +104,7 @@ int fp8_case(mix::fp8::Weights& weights, const Fixture& catalog, const Reference
 void add_combine_mix_cases(OpSuite& suite) {
     using namespace mix::fp8;
     using enum ops::LinearPolicy;
-#if NINFER_TARGET_RTX5090
+#if NINFER_TARGET_RTX5090 || NINFER_TARGET_V100
     constexpr int widths[]{2048, 5120};
 #else
     constexpr int widths[]{2048};

@@ -7,7 +7,9 @@ target_sources(ninfer_ops PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/sparse_gqa/sparse_gqa.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/sparse_gqa/launch.cu"
 )
-target_sources(ninfer_ops_non_rdc PRIVATE "${CMAKE_CURRENT_LIST_DIR}/sparse_gqa/block_union.cu")
+if(NOT NINFER_TARGET STREQUAL "v100")
+  target_sources(ninfer_ops_non_rdc PRIVATE "${CMAKE_CURRENT_LIST_DIR}/sparse_gqa/block_union.cu")
+endif()
 
 target_sources(ninfer_ops PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/indexer/${NINFER_TARGET}/plan.cpp"

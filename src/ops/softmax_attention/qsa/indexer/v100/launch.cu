@@ -50,7 +50,7 @@ void launch_indexer_windows(Args input, IndexerPlan plan, std::size_t, std::size
             } else {
                 const auto blocks = a.width * a.batch * plan.partitions;
                 indexer_partition_select<kIndexerPartition, 6, 2><<<blocks, 256, 0, stream>>>(a);
-                launch_indexer_finish<6, 2>(a, stream);
+                launch_indexer_finish<6, 2, kIndexerPartition, 64>(a, stream);
             }
         }
     });
