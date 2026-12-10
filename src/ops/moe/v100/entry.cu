@@ -7,6 +7,8 @@
 
 #include <cuda_bf16.h>
 #include <cub/block/block_radix_sort.cuh>
+#include <cub/block/block_scan.cuh>
+#include <mma.h>
 
 namespace ninfer::ops {
 namespace {
@@ -159,9 +161,11 @@ struct Assignments {
     }
 };
 
+template <bool SharedOnly = false>
 __global__ void product(const BF* x, ExpertMatrixDeviceView bank, Matrix shared, Assignments a,
                         kernel::TokenValidity valid, float* intermediate) {
-    const int row = blockIdx.x * warps + threadIdx.x / 32, t = blockIdx.y, slot = blockIdx.z;
+    const int row = blockIdx.x * warps + threadIdx.x / 32, t = blockIdx.y,
+              slot = SharedOnly ? a.routed_slots : int(blockIdx.z);
     Matrix m{};
     if (!valid.contains(t)) return;
     if (!a.matrix(t, slot, bank, shared, m)) {
@@ -187,6 +191,8 @@ __global__ void product(const BF* x, ExpertMatrixDeviceView bank, Matrix shared,
     if (!(threadIdx.x % 32))
         intermediate[(t * a.slots() + slot) * I + row] = gate / (1.f + expf(-gate)) * up;
 }
+
+#include "ops/moe/v100/prefill.cuh"
 
 __global__ void project_down(const float* intermediate, ExpertMatrixDeviceView bank, Matrix shared,
                              Assignments a, kernel::TokenValidity valid, void* output, bool bf16,
@@ -237,6 +243,7 @@ enum class Operation { Route, Routed, Complete };
 struct Storage {
     Tensor scores, hidden, shared;
     ExpertRoutes routes;
+    PrefillStorage prefill;
 };
 
 template <class Arena>
@@ -248,23 +255,30 @@ Storage allocate(Arena& arena, Operation op, int n, ExpertSubsetKind subset, boo
         s.shared = arena.alloc(DType::FP32, {n});
     }
     const int slots = (subset == ExpertSubsetKind::None ? 0 : K) + int(shared);
-    if (op != Operation::Route && slots) s.hidden = arena.alloc(DType::FP32, {I, slots, n});
+    if (op != Operation::Route && slots) {
+        s.hidden = arena.alloc(DType::FP32, {I, slots, n});
+        s.prefill = allocate_prefill(arena, n, subset, shared);
+    }
     return s;
 }
 
 std::size_t capacity(Operation op, int first, int last, ExpertSubsetKind subset, bool shared) {
     detail::validate_interval(first, last);
     detail::validate_subset_kind(subset);
-    WorkspaceLayoutBuilder layout;
-    allocate(layout, op, std::min(chunk, last), subset, shared);
-    return layout.peak_bytes(1);
+    const std::array boundaries{prefill_shared_min_tokens, prefill_routed_min_tokens};
+    return detail::interval_capacity(first, last, boundaries, prefill_window, [&](int n) {
+        WorkspaceLayoutBuilder layout;
+        const int width = op == Operation::Route ? chunk : prefill_slice_tokens(n, subset, shared);
+        allocate(layout, op, std::min(width, n), subset, shared);
+        return layout.peak_bytes(1);
+    });
 }
 
 template <class F>
-void slices(MemoryArena& arena, int n, F run) {
-    for (std::int64_t start = 0; start < n; start += chunk) {
+void slices(MemoryArena& arena, int n, int width, F run) {
+    for (std::int64_t start = 0; start < n; start += width) {
         auto scope = arena.scope();
-        run(static_cast<int>(start), std::min(chunk, n - static_cast<int>(start)));
+        run(static_cast<int>(start), std::min(width, n - static_cast<int>(start)));
     }
 }
 
@@ -283,8 +297,8 @@ void route(const Tensor& x, const Weight& control, ExpertRoutes routes, Tensor s
 
 void experts(const Tensor& x, const CudaSwiGLUExperts& weights, ExpertRoutes routes,
              ExpertSubset subset, const SwiGLUWeights* shared, Tensor coefficient, MoeEpilogue mode,
-             Tensor out, Tensor intermediate, kernel::TokenValidity validity, int n,
-             CudaExecutionView exec) {
+             Tensor out, Tensor intermediate, const PrefillStorage& prefill,
+             kernel::TokenValidity validity, int n, CudaExecutionView exec) {
     Assignments a{static_cast<const int*>(routes.ids.data),
                   static_cast<const float*>(routes.coefficients.data),
                   static_cast<const int*>(subset.mask.data),
@@ -297,10 +311,15 @@ void experts(const Tensor& x, const CudaSwiGLUExperts& weights, ExpertRoutes rou
         return;
     }
     auto* mid = static_cast<float*>(intermediate.data);
-    product<<<dim3(I / warps, n, slots), warps * 32, 0, exec.stream()>>>(
-        static_cast<const BF*>(x.data), weights.bank.gate_up,
-        shared ? shared_matrix(shared->gate_up.weight) : Matrix{}, a, validity, mid);
-    CUDA_CHECK(cudaGetLastError());
+    if (prefill.exponents.data) {
+        const auto matrix = shared ? shared_matrix(shared->gate_up.weight) : Matrix{};
+        launch_prefill_product(x, weights, matrix, a, validity, prefill, n, mid, exec);
+    } else {
+        product<false><<<dim3(I / warps, n, slots), warps * 32, 0, exec.stream()>>>(
+            static_cast<const BF*>(x.data), weights.bank.gate_up,
+            shared ? shared_matrix(shared->gate_up.weight) : Matrix{}, a, validity, mid);
+        CUDA_CHECK(cudaGetLastError());
+    }
     project_down<<<dim3(H / warps, n), warps * 32, 0, exec.stream()>>>(
         mid, weights.bank.down, shared ? shared_matrix(shared->down.weight) : Matrix{}, a, validity,
         out.data, out.dtype == DType::BF16, mode == MoeEpilogue::AddResidual);
@@ -344,14 +363,15 @@ void routed(const Tensor& x, const RoutedSwiGLUProfile& p, const CudaSwiGLUExper
                               : MemorySpan{nullptr, 0, workspace.device()});
     operands.workspace(scratch.storage());
     operands.finish();
-    slices(scratch, tokens, [&](int start, int n) {
+    slices(scratch, tokens, prefill_slice_tokens(tokens, subset.kind, shared != nullptr),
+           [&](int start, int n) {
         auto s = allocate(scratch, Operation::Routed, n, subset.kind, shared != nullptr);
         experts(x.slice(1, start, n), w,
                 subset.kind == ExpertSubsetKind::None ? ExpertRoutes{}
                                                       : slice_routes(routes, start, n),
                 subset, shared ? &shared->weights : nullptr,
                 shared ? shared->coefficients.slice(0, start, n) : Tensor{}, mode,
-                out.slice(1, start, n), s.hidden, {}, n, exec);
+                out.slice(1, start, n), s.hidden, s.prefill, {}, n, exec);
     });
 }
 } // namespace
@@ -376,7 +396,7 @@ void topk_softmax_route(const Tensor& x, const RouteProfile& p, const Weight& w,
         workspace.alloc_bytes(topk_softmax_route_workspace_capacity_bytes(p, tokens, tokens)));
     operands.workspace(scratch.storage());
     operands.finish();
-    slices(scratch, tokens, [&](int start, int n) {
+    slices(scratch, tokens, chunk, [&](int start, int n) {
         auto s = allocate(scratch, Operation::Route, n, ExpertSubsetKind::All, false);
         route(x.slice(1, start, n), w, slice_routes(routes, start, n), shared.slice(0, start, n),
               s.scores, kernel::token_validity(validity, start), n, exec);
@@ -437,13 +457,14 @@ void topk_softmax_swiglu_moe(const Tensor& x, const MoeProfile& p, const MoeWeig
         topk_softmax_swiglu_moe_workspace_capacity_bytes(p, subset.kind, mode, tokens, tokens)));
     operands.workspace(scratch.storage());
     operands.finish();
-    slices(scratch, tokens, [&](int start, int n) {
+    slices(scratch, tokens, prefill_slice_tokens(tokens, subset.kind, true),
+           [&](int start, int n) {
         auto s     = allocate(scratch, Operation::Complete, n, subset.kind, true);
         auto input = x.slice(1, start, n);
         auto valid = kernel::token_validity(validity, start);
         route(input, w.control, s.routes, s.shared, s.scores, valid, n, exec);
         experts(input, w.routed, s.routes, subset, &w.shared, s.shared, mode,
-                out.slice(1, start, n), s.hidden, valid, n, exec);
+                out.slice(1, start, n), s.hidden, s.prefill, valid, n, exec);
     });
 }
 } // namespace ninfer::ops
