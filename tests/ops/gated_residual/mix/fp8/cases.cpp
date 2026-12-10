@@ -1,4 +1,5 @@
 #include "support.h"
+#include "range_cases.h"
 #include "core/decode_graph.h"
 #include "core/platform.h"
 
@@ -6,6 +7,25 @@ namespace ninfer::test::hc {
 void add_fp8_mix_cases(OpSuite& suite) {
     namespace f = mix::fp8;
     using enum ops::LinearPolicy;
+    for (int m : {1, 129}) {
+        suite.add("block-mix/fp8/h2048/represented-range/lowest-bit/m" + std::to_string(m),
+                  [m] { return f::represented_range(f::RangeCase::LowestBit, m); },
+                  {{"format", "fp8"}, {"width", "2048"}});
+        suite.add("block-mix/fp8/h2048/represented-range/injection/m" + std::to_string(m),
+                  [m] { return f::represented_range(f::RangeCase::Injection, m); },
+                  {{"format", "fp8"}, {"width", "2048"}});
+    }
+    for (int m : {1, 2, 129})
+        suite.add("block-mix/fp8/h2048/represented-range/cancellation/m" + std::to_string(m),
+                  [m] { return f::represented_range(f::RangeCase::Cancellation, m); },
+                  {{"format", "fp8"}, {"width", "2048"}});
+    suite.add("block-mix/fp8/h2048/represented-range/compensated/m1",
+              [] { return f::represented_range(f::RangeCase::Compensated, 1); },
+              {{"format", "fp8"}, {"width", "2048"}});
+    suite.add("block-mix/fp8/h2048/represented-range/mixed",
+              [] { return f::represented_range(f::RangeCase::Mixed, 129); }, {{"format", "fp8"}, {"width", "2048"}});
+    suite.add("block-mix/fp8/h2048/represented-range/compensated",
+              [] { return f::represented_range(f::RangeCase::Compensated, 513); }, {{"format", "fp8"}, {"width", "2048"}});
 
     struct Case {
         int m;
