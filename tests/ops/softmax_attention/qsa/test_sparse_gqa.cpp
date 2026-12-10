@@ -181,6 +181,52 @@ int prefill_range(int pattern) {
            (arena.used() != 0 || arena.peak_used() > bytes);
 }
 
+int prefill_probability_low_bit(bool range_probe) {
+    auto& device = cuda_environment().context;
+    Fixture f(64, 1, 4, true, KvCacheStorage::BFloat16, false, 16, 2);
+    f.live_limit = 1;
+    f.reset(0, 1);
+    // Four represented logits are -2^-12+2^-25, 0, 0, 0. FP64-reference
+    // output is approximately 1.48996e-8. All 256 channels see that same
+    // residual, so the existing normwise criterion remains meaningful.
+    for (int h = 0; h < f.q_heads; ++h) {
+        auto* q = f.qhost.data() + h * 256;
+        std::fill_n(q, 256, f32_to_bf16(0.f));
+        q[0] = q[1] = f32_to_bf16(16.f);
+        // A separate head in each KV group varies the logit of the fourth
+        // (zero-value) row. All other heads see identical public operands.
+        if (range_probe && h % 8 == 7) q[2] = f32_to_bf16(16.f);
+        std::fill_n(f.ghost.data() + h * 256, 256, f32_to_bf16(32.f));
+    }
+    const int page = f.tables[f.selectors[0] * f.table_stride];
+    const float values[]{1.f, -1.f, 0x1p-12f, 0.f};
+    for (int h = 0; h < f.kv_heads; ++h) {
+        for (int row = 0; row < 4; ++row) {
+            const auto key = f.keys.offset(0, h, row, page);
+            const auto val = f.values.offset(0, h, row, page);
+            std::fill_n(f.keys.host.data() + key, 256, f32_to_bf16(0.f));
+            if (row == 0) {
+                f.keys.host[key] = f32_to_bf16(-0x1p-12f);
+                f.keys.host[key + 1] = f32_to_bf16(0x1p-25f);
+            }
+            if (row == 3) f.keys.host[key + 2] = f32_to_bf16(-40.f);
+            std::fill_n(f.values.host.data() + val, 256,
+                        ninfer::test::qsa::sparse::half(values[row]));
+        }
+    }
+    f.upload();
+    const auto bytes = ops::qsa_sparse_gqa_workspace_capacity_bytes(
+        f.storage, f.q_heads, f.kv_heads, f.bucket, f.B, f.T, f.T,
+        device.execution_view().multiprocessor_count());
+    GuardedDeviceBuffer scratch(std::max<std::size_t>(bytes, 256));
+    MemoryArena arena(scratch.span());
+    f.launch(arena, device.execution_view());
+    device.synchronize();
+    return verify(f, range_probe ? "probability low bit, wide range head"
+                                 : "probability low bit, ordinary heads") +
+           scratch.verify_guards("probability low bit") + (arena.used() != 0 || arena.peak_used() > bytes);
+}
+
 int prefill_probabilities(bool underflow) {
     auto& device = cuda_environment().context;
     Fixture f(64, 1, 256, true, KvCacheStorage::BFloat16, false, 16, 2);
@@ -1466,6 +1512,11 @@ int main(int argc, char** argv) {
     suite.add("sparse_gqa/bf16/qwen4/prefill/bounded_scale_fallback",
               [] { return prefill_range(4); },
               {{"format", "bf16"}, {"suite", "qwen4"}});
+    for (bool range_probe : {true, false})
+        suite.add(std::string("sparse_gqa/bf16/qwen4/prefill/probability_low_bit/") +
+                      (range_probe ? "wide_range_head" : "ordinary_heads"),
+                  [=] { return prefill_probability_low_bit(range_probe); },
+                  {{"format", "bf16"}, {"suite", "qwen4"}});
     for (bool underflow : {false, true})
         suite.add(std::string("sparse_gqa/bf16/qwen4/prefill/probability_") +
                       (underflow ? "underflow" : "residual"),

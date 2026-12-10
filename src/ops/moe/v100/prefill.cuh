@@ -25,7 +25,7 @@ int prefill_slice_tokens(int n, ExpertSubsetKind subset, bool shared) {
 struct PrefillStorage {
     Tensor exponents, safe;
     Tensor counts, offsets, cursors, assignments, jobs;
-    Tensor down_high, down_low, down_exponents, down_safe, down_projection;
+    Tensor down_high, down_middle, down_low, down_exponents, down_safe, down_projection;
     int down_slots = 0;
 };
 
@@ -46,6 +46,7 @@ PrefillStorage allocate_prefill(Arena& arena, int n, ExpertSubsetKind subset, bo
     if (routed_down || shared_prefill(n, shared)) {
         s.down_slots = routed_down ? K + int(shared) : 1;
         s.down_high = arena.alloc(DType::FP16, {I, s.down_slots, n});
+        s.down_middle = arena.alloc(DType::FP16, {I, s.down_slots, n});
         s.down_low = arena.alloc(DType::FP16, {I, s.down_slots, n});
         s.down_exponents = arena.alloc(DType::I32, {s.down_slots, n});
         s.down_safe = arena.alloc(DType::I32, {s.down_slots, n});

@@ -14,7 +14,8 @@ __device__ __forceinline__ int down_plane(int token, int slot, int slots) {
 
 __global__ void prepare_prefill_down(const float* hidden, ExpertMatrixDeviceView bank,
                                     Assignments a, kernel::TokenValidity valid, int planes,
-                                    int* exponents, int* safe, __half* high, __half* low) {
+                                    int* exponents, int* safe, __half* high,
+                                    __half* middle, __half* low) {
     const int plane = blockIdx.x, token = plane / planes;
     const int slot = planes > 1 ? plane % planes : a.routed_slots;
     const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
@@ -64,23 +65,13 @@ __global__ void prepare_prefill_down(const float* hidden, ExpertMatrixDeviceView
     bool represented = true;
     for (int k = threadIdx.x; k < I; k += warps * 32) {
         const float original = row[k];
-        const float scaled = __fmul_rn(original, to_half);
-        const auto hi = __float2half_rn(scaled);
-        const float hi_float = __half2float(hi);
-        const float residual = __fsub_rn(scaled, hi_float);
-        const auto lo = __float2half_rn(residual);
-        const float lo_float = __half2float(lo);
-        const float restored = __fmul_rn(__fadd_rn(hi_float, lo_float), from_half);
-        // Two halves are an internal approximation, not an observable staging
-        // cast or an exact24-bit test. Keep non-finite/range and complete
-        // represented-value underflow on SIMT. A low residual rounded tozero
-        // loses <=2^-25 in normalized units (<2^-39 of a nonzero row's max),
-        // so it does not alone reject an entire row. Existing A16 judges error.
-        represented = represented && isfinite(scaled) && isfinite(hi_float) &&
-            isfinite(lo_float) && isfinite(restored) &&
-            (original == 0.F || (scaled != 0.F && hi_float != 0.F && restored != 0.F));
-        high[plane * I + k] = hi;
-        low[plane * I + k] = lo;
+        const auto packed = common::pack_fp32_fp16x3(original, to_half, from_half);
+        // The shared codec verifies exact original reconstruction and the last
+        // residual bit. Unrepresentable rows keep the original FP32 SIMT path.
+        represented = represented && packed.exact;
+        high[plane * I + k] = packed.high;
+        middle[plane * I + k] = packed.middle;
+        low[plane * I + k] = packed.low;
     }
     const int all_represented = __syncthreads_and(represented);
     if (threadIdx.x == 0) safe[plane] = all_represented;
@@ -88,7 +79,7 @@ __global__ void prepare_prefill_down(const float* hidden, ExpertMatrixDeviceView
 
 template <bool Shared>
 __global__ void prefill_down_kernel(ExpertMatrixDeviceView bank, Matrix shared, Assignments a,
-                                   const __half* high, const __half* low,
+                                   const __half* high, const __half* middle, const __half* low,
                                    const int* exponents, const int* safe, int planes,
                                    const int* counts, const int* offsets,
                                    const int* assignments, const int* jobs,
@@ -136,15 +127,17 @@ __global__ void prefill_down_kernel(ExpertMatrixDeviceView bank, Matrix shared, 
         if (!m.packed.codes) return; // Preparation made all of these slots unsafe.
     }
     __shared__ __align__(32) __half high_tile[prefill_rows][prefill_stride];
+    __shared__ __align__(32) __half middle_tile[prefill_rows][prefill_stride];
     __shared__ __align__(32) __half low_tile[prefill_rows][prefill_stride];
     __shared__ __align__(32) __half weight_tile[warps][16][prefill_stride];
     __shared__ __align__(32) float result[warps][prefill_rows][16];
     nvcuda::wmma::fragment<nvcuda::wmma::matrix_a, 16, 16, 16, __half,
-                          nvcuda::wmma::row_major> hi_input, lo_input;
+                          nvcuda::wmma::row_major> hi_input, mid_input, lo_input;
     nvcuda::wmma::fragment<nvcuda::wmma::matrix_b, 16, 16, 16, __half,
                           nvcuda::wmma::col_major> weight;
-    nvcuda::wmma::fragment<nvcuda::wmma::accumulator, 16, 16, 16, float> hi_acc, lo_acc;
+    nvcuda::wmma::fragment<nvcuda::wmma::accumulator, 16, 16, 16, float> hi_acc, mid_acc, lo_acc;
     nvcuda::wmma::fill_fragment(hi_acc, 0.F);
+    nvcuda::wmma::fill_fragment(mid_acc, 0.F);
     nvcuda::wmma::fill_fragment(lo_acc, 0.F);
     const int weight_first = first + warp * 16;
     for (int k0 = 0; k0 < I; k0 += prefill_k) {
@@ -153,6 +146,8 @@ __global__ void prefill_down_kernel(ExpertMatrixDeviceView bank, Matrix shared, 
             const int plane = item < rows ? down_plane(tokens[item], slots[item], planes) : -1;
             const bool active = plane >= 0 && safe[plane];
             high_tile[item][column] = active ? high[plane * I + k0 + column] : __float2half_rn(0.F);
+            middle_tile[item][column] = active
+                ? middle[plane * I + k0 + column] : __float2half_rn(0.F);
             low_tile[item][column] = active ? low[plane * I + k0 + column] : __float2half_rn(0.F);
         }
         for (int cell = lane; cell < 16 * prefill_k; cell += 32)
@@ -160,15 +155,18 @@ __global__ void prefill_down_kernel(ExpertMatrixDeviceView bank, Matrix shared, 
                 prefill_weight<I>(m, weight_first + cell / prefill_k, k0 + cell % prefill_k);
         __syncthreads();
         nvcuda::wmma::load_matrix_sync(hi_input, &high_tile[0][0], prefill_stride);
+        nvcuda::wmma::load_matrix_sync(mid_input, &middle_tile[0][0], prefill_stride);
         nvcuda::wmma::load_matrix_sync(lo_input, &low_tile[0][0], prefill_stride);
         nvcuda::wmma::load_matrix_sync(weight, &weight_tile[warp][0][0], prefill_stride);
         nvcuda::wmma::mma_sync(hi_acc, hi_input, weight, hi_acc);
+        nvcuda::wmma::mma_sync(mid_acc, mid_input, weight, mid_acc);
         nvcuda::wmma::mma_sync(lo_acc, lo_input, weight, lo_acc);
         __syncthreads();
     }
 #pragma unroll
     for (int element = 0; element < hi_acc.num_elements; ++element)
-        hi_acc.x[element] = __fadd_rn(hi_acc.x[element], lo_acc.x[element]);
+        hi_acc.x[element] = common::combine_fp16x3(
+            hi_acc.x[element], mid_acc.x[element], lo_acc.x[element]);
     nvcuda::wmma::store_matrix_sync(&result[warp][0][0], hi_acc, 16,
                                    nvcuda::wmma::mem_row_major);
     __syncthreads();
@@ -186,18 +184,19 @@ void launch_prefill_down(const CudaSwiGLUExperts& weights, Matrix shared, Assign
                          kernel::TokenValidity valid, const PrefillStorage& storage,
                          int n, const float* hidden, CudaExecutionView exec) {
     auto* high = static_cast<__half*>(storage.down_high.data);
+    auto* middle = static_cast<__half*>(storage.down_middle.data);
     auto* low = static_cast<__half*>(storage.down_low.data);
     auto* exponents = static_cast<int*>(storage.down_exponents.data);
     auto* safe = static_cast<int*>(storage.down_safe.data);
     auto* output = static_cast<float*>(storage.down_projection.data);
     prepare_prefill_down<<<n * storage.down_slots, warps * 32, 0, exec.stream()>>>(
-        hidden, weights.bank.down, a, valid, storage.down_slots, exponents, safe, high, low);
+        hidden, weights.bank.down, a, valid, storage.down_slots, exponents, safe, high, middle, low);
     CUDA_CHECK(cudaGetLastError());
     if (storage.down_slots > 1) {
         const int max_jobs = (K * n + prefill_rows - 1) / prefill_rows + E;
         prefill_down_kernel<false>
             <<<dim3(H / 64, max_jobs), warps * 32, 0, exec.stream()>>>(
-                weights.bank.down, {}, a, high, low, exponents, safe, storage.down_slots,
+                weights.bank.down, {}, a, high, middle, low, exponents, safe, storage.down_slots,
                 static_cast<const int*>(storage.counts.data),
                 static_cast<const int*>(storage.offsets.data),
                 static_cast<const int*>(storage.assignments.data),
@@ -208,7 +207,7 @@ void launch_prefill_down(const CudaSwiGLUExperts& weights, Matrix shared, Assign
         prefill_down_kernel<true>
             <<<dim3(H / 64, (n + prefill_rows - 1) / prefill_rows),
                warps * 32, 0, exec.stream()>>>(
-                {}, shared, a, high, low, exponents, safe, storage.down_slots,
+                {}, shared, a, high, middle, low, exponents, safe, storage.down_slots,
                 nullptr, nullptr, nullptr, nullptr, n, output);
         CUDA_CHECK(cudaGetLastError());
     }
