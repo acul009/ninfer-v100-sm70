@@ -3,6 +3,7 @@
 #include <optional>
 
 #include "core/buffer.h"
+#include "core/platform.h"
 #include "state_fixture.cuh"
 #include "ragged_fixture.cuh"
 #include "ninfer/ops/kv_cache_append.h"
@@ -35,6 +36,27 @@ __global__ void initialize_sparse_source(__nv_bfloat16* words, std::size_t count
         words[i] = __float2bfloat16_rn((int(x % 10001) - 5000) / 3000.0f);
     }
 }
+
+// The V100 build does not provide generic cache append. Initialize its represented
+// BF16-key/FP16-value planes directly, outside the measured public attention call.
+#if NINFER_TARGET_V100
+__global__ void initialize_sparse_bf16_cache(std::byte* key, std::byte* value,
+                                            std::size_t stride, std::size_t words, int heads) {
+    for (std::size_t i = blockIdx.x * blockDim.x + threadIdx.x; i < words;
+         i += std::size_t(gridDim.x) * blockDim.x) {
+        const auto token = i / (256 * heads), head = i / 256 % heads, d = i % 256;
+        const auto source = (token / 64 * heads + head) * 64 * 256 + token % 64 * 256 + d;
+        const auto offset = token / 64 * stride + (head * 64 * 256 + token % 64 * 256 + d) * 2;
+        for (int plane = 0; plane < 2; ++plane) {
+            unsigned x = unsigned(source) + (plane ? 1311u : 701u);
+            x ^= x >> 16; x *= 0x7feb352dU; x ^= x >> 15; x *= 0x846ca68bU; x ^= x >> 16;
+            const auto v = __float2bfloat16_rn((int(x % 10001) - 5000) / 3000.0f);
+            if (plane) *reinterpret_cast<__half*>(value + offset) = __float2half_rn(__bfloat162float(v));
+            else *reinterpret_cast<__nv_bfloat16*>(key + offset) = v;
+        }
+    }
+}
+#endif
 
 __global__ void copy_sparse_plane(const std::uint8_t* src, std::size_t src_record_stride,
                                   std::uint8_t* dst, std::size_t dst_record_stride, int row_bytes,
@@ -168,6 +190,18 @@ struct SparseGqaFixture {
         const int main_planes = int(geometry.planes.size());
         if (o.op == "chain") geometry.planes.push_back({DType::BF16, 128, 1, 256, 4});
         packed = std::make_unique<tool::PackedKVFixture>(execution.device(), geometry, pages);
+#if NINFER_TARGET_V100
+        if (o.storage != KvCacheStorage::BFloat16)
+            throw std::invalid_argument("V100 QSA fixture initialization requires BF16 cache");
+        const auto base = packed->physical_offset(0);
+        auto* storage = static_cast<std::byte*>(packed->storage().data);
+        initialize_sparse_bf16_cache<<<1024, 256, 0, execution.stream()>>>(
+            storage + base + packed->layout().planes[0].tensor.region.offset,
+            storage + base + packed->layout().planes[1].tensor.region.offset,
+            packed->record_stride(), std::size_t(pages) * 64 * o.kv_heads * 256, o.kv_heads);
+        CUDA_CHECK(cudaGetLastError());
+        CUDA_CHECK(cudaStreamSynchronize(execution.stream()));
+#else
         {
             // Reuse the scratch for cache initialization even at 32 rows of M1 history.
             const int chunk_pages = std::min(512, pages);
@@ -230,6 +264,7 @@ struct SparseGqaFixture {
             CUDA_CHECK(cudaGetLastError());
             CUDA_CHECK(cudaStreamSynchronize(execution.stream()));
         }
+#endif
         if (o.op == "chain") {
             auto index_data = make_bf16(std::size_t(pages) * 16 * 128, 113);
             packed->upload_plane(main_planes,
