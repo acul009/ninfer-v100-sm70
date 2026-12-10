@@ -80,6 +80,22 @@ inline std::vector<std::uint16_t> overflow_inputs(int k, int t, std::uint32_t) {
     return input;
 }
 
+// The public runner may generate the maximum T and test its prefixes. Depend
+// only on token index so individual and grouped runs exercise identical masks.
+inline std::vector<std::uint16_t> mixed_overflow_inputs(int k, int t, std::uint32_t) {
+    std::vector<std::uint16_t> input(std::size_t(k) * t);
+    for (int token = 0; token < t; ++token) {
+        auto* x = input.data() + std::size_t(token) * k;
+        if (token == 1 || token == 2 || token == 4 || token == 7) {
+            const auto huge = std::uint16_t((254u << 7) | ((token & 1) << 15));
+            x[0] = x[4] = x[8] = huge;
+        } else {
+            x[0] = std::uint16_t(((127 + 116) << 7) | (token << 3));
+        }
+    }
+    return input;
+}
+
 inline void add_cases(linear_suite::Suite& suite) {
     constexpr auto fp8 = QType::FP8_E4M3FN_ROW_BF16;
     constexpr auto a16 = ops::LinearPolicy::A16Only;
@@ -96,6 +112,14 @@ inline void add_cases(linear_suite::Suite& suite) {
     overflow.activation_generator = overflow_inputs;
     overflow.row_sampler = [](int n) { return std::vector{0, 1, 2, 3, n - 1}; };
     linear::add_shape(suite, fp8, linear::ActivationRecipe::Hashed, overflow_weights, overflow);
+
+    const std::array<linear::Invocation, 3> mixed_calls{{
+        {2}, {4}, {8, linear::CallForm::Policy, a16, true}}};
+    linear::ShapeCase mixed{4, 16, 2551U, linear::Comparison::Sampled, true, mixed_calls};
+    mixed.activation_generator = mixed_overflow_inputs;
+    // The cancellation rows stay O(1) for both ordinary and recovered tokens.
+    mixed.row_sampler = [](int) { return std::vector{1, 3}; };
+    linear::add_shape(suite, fp8, linear::ActivationRecipe::Hashed, overflow_weights, mixed);
 
     // GDN split parent. The second segment checks native FP8 rows and scale
     // addresses after a nonzero row offset. QSA places two fast segments

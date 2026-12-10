@@ -73,7 +73,9 @@ int main(int argc, char** argv) {
                                         {1.0 / 256, 1.0 / 256, 2.0 / 256}};
     prefill_split.bias = true;
     linear_split::add_profile(suite, prefill_split,
-                              {{.t = 128, .graph = true, .input_seed = 2027U,
+                              {{.t = 8, .graph = true, .input_seed = 2027U,
+                                .changed_seed = 2029U, .full_rows = true},
+                               {.t = 128, .graph = true, .input_seed = 2027U,
                                 .changed_seed = 2029U, .full_rows = true}});
     const std::array<linear_add::Invocation, 1> prefill_add{{
         {128, Policy::A16Only, linear_add::GraphReplay::OriginalNegative}}};
