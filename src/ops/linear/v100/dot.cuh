@@ -57,4 +57,23 @@ __device__ __forceinline__ float dot(const __nv_bfloat16* input, const void* wei
     return total;
 }
 
+// Only the output-owning lane calls this recovery. The representable answer
+// may be finite even if FP32 overflows before cancellation or row scaling.
+static __device__ __noinline__ float fp8_projection_wide(const __nv_bfloat16* input,
+                                                         const std::uint8_t* codes,
+                                                         float scale, int columns) {
+    double sum = 0.;
+    for (int k = 0; k < columns; ++k)
+        sum += double(__bfloat162float(input[k])) * double(common::decode_e4m3(codes[k]));
+    return static_cast<float>(sum * double(scale));
+}
+
+__device__ __forceinline__ float finish_fp8_projection(float value, const __nv_bfloat16* input,
+                                                       const void* weights, const void* scales,
+                                                       std::int64_t row, int columns) {
+    if (isfinite(value)) return value;
+    const auto* codes = static_cast<const std::uint8_t*>(weights) + row * columns;
+    const float scale = __bfloat162float(static_cast<const __nv_bfloat16*>(scales)[row]);
+    return fp8_projection_wide(input, codes, scale, columns);
+}
 } // namespace ninfer::ops::detail::volta

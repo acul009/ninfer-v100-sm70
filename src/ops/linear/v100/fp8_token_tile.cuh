@@ -84,10 +84,12 @@ __global__ void project_token_tile(const __nv_bfloat16* input, const std::uint8_
     if (threadIdx.x % 32) return;
 #pragma unroll
     for (int t = 0; t < Tokens; ++t) {
-        float value = gate[t];
+        const auto* token = input + std::int64_t(t) * columns;
+        float value = finish_fp8_projection(gate[t], token, codes, scales, first_row + row, columns);
         if (bias) value += __bfloat162float(bias[first_row + row]);
         if constexpr (Mode == ProjectionOutput::SwiGLU) {
-            float u = up[t];
+            float u = finish_fp8_projection(up[t], token, codes, scales,
+                                            first_row + row + rows, columns);
             if (bias) u += __bfloat162float(bias[first_row + row + rows]);
             if (limit > 0) {
                 value = fminf(value, limit);

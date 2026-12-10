@@ -1,6 +1,7 @@
 #include "ops/linear/v100/projection.h"
 #include "ops/linear/v100/dot.cuh"
 #include "ops/linear/v100/fp8_token_tile.cuh"
+#include "ops/linear/v100/fp8_prefill.cuh"
 #include "ops/linear/v100/q4_dot.cuh"
 #include "ops/linear/v100/q8_dot.cuh"
 
@@ -16,9 +17,15 @@ __device__ float projection_dot(const __nv_bfloat16* input, const void* weights,
                           static_cast<const __half*>(scales), row, columns);
     else if constexpr (Format == QType::Q4_G64_FP16)
         return q4_g64_dot(input, weights, scales, row, columns);
-    else
-        return dot<(Format == QType::FP8_E4M3FN_ROW_BF16)>(
+    else {
+        constexpr bool fp8 = Format == QType::FP8_E4M3FN_ROW_BF16;
+        const float value = dot<fp8>(
             input, weights, static_cast<const __nv_bfloat16*>(scales), row, columns);
+        if constexpr (fp8)
+            if (threadIdx.x % 32 == 0)
+                return finish_fp8_projection(value, input, weights, scales, row, columns);
+        return value;
+    }
 }
 
 template <QType Format, ProjectionOutput Mode>
@@ -60,6 +67,7 @@ void validate_projection_profile(QType format, int rows, int columns) {
 
 void project_rows(const Tensor& x, const Weight& w, int first_row, const Tensor& out,
                   cudaStream_t stream, const Tensor* bias, ProjectionOutput mode, float limit) {
+    if (dense_prefill::try_launch(x, w, first_row, out, stream, bias, mode)) return;
     const dim3 grid((static_cast<unsigned>(out.ne[0]) + warps - 1) / warps,
                     std::min(x.ne[1], 65535));
     auto launch = [&]<QType Format, ProjectionOutput Mode>() {
