@@ -456,6 +456,51 @@ int run(Fixture& f, const Case& c, const std::string& label) {
     return failures;
 }
 
+int test_shared_cancellation() {
+    Fixture fixture;
+    const auto set_shared = [](Matrix& matrix, auto fill) {
+        auto& packed = matrix.packed[0];
+        std::fill(packed.payload.begin(), packed.payload.end(), std::uint8_t{0});
+        for (int row = 0; row < packed.weight.n; ++row)
+            codec::store_u16_le(packed.payload, packed.scale_plane_offset + row * 2,
+                                f32_to_bf16(1.F));
+        fill(packed.payload);
+        auto& values = matrix.decoded[0];
+        parallel_elements(values.size(), [&](std::size_t index) {
+            values[index] = quantized_weight::logical_weight_fp64(
+                packed, index / packed.weight.k, index % packed.weight.k);
+        });
+        matrix.device.copy_from_host(packed.payload.data(), matrix.stride);
+    };
+    set_shared(fixture.shared_gu, [](auto& bytes) {
+        // Exact E4M3FN codes:128=0x70,1=0x38. All row scales are1.
+        bytes[2]           = 0x70;
+        bytes[H + 2]       = 0x70;
+        bytes[I * H]       = 0x38;
+        bytes[I * H + 1]   = 0x38;
+        bytes[(I + 1) * H] = 0x38;
+    });
+    set_shared(fixture.shared_down, [](auto& bytes) {
+        for (int row = 0; row < H; ++row) {
+            bytes[row * I]     = 0x38;
+            bytes[row * I + 1] = 0xb8; // Exact E4M3FN -1.
+        }
+    });
+    for (auto& pattern : fixture.patterns) {
+        std::fill(pattern.x.begin(), pattern.x.end(), 0.F);
+        pattern.x[0] = pattern.x[2] = 1.F;
+        pattern.x[1] = std::ldexp(1.F, -12);
+        pattern.beta = 1.F;
+    }
+    fixture.base_patterns = fixture.patterns;
+    // The full represented-input FP64 oracle computes two hidden values
+    // 128.03125 and128, whose shared down sum is0.03125 at every output row.
+    // This small signal must survive the fused Op; no private cast is in the oracle.
+    const Case test{128, false, false, true, false, false, ExpertSubsetKind::None,
+                    DType::FP32};
+    return run(fixture, test, "shared/prefill-cancellation/a16");
+}
+
 int test_capacity() {
     for (bool complete : {false, true})
         for (bool a4 : {false, true})
@@ -525,6 +570,8 @@ int test_rejections(Fixture& f) {
 void add_nvfp4_h2048_cases(OpSuite& suite) {
     const std::string prefix = "moe/nvfp4_h2048/";
     suite.add(prefix + "capacity", test_capacity, {{"format", "nvfp4_h2048"}});
+    suite.add(prefix + "shared/prefill-cancellation/a16", test_shared_cancellation,
+              {{"format", "nvfp4_h2048"}, {"policy", "a16"}, {"execution", "eager"}});
     std::vector<OpCase> catalogue;
     std::vector<std::pair<Case, std::string>> cases;
     const auto add = [&](Case c, std::string id = {}) {
