@@ -7,6 +7,7 @@
 #include "cuda_fixture.h"
 #include "core/buffer.h"
 #include "core/decode_graph.h"
+#include <cmath>
 #include <numeric>
 #include <utility>
 
@@ -125,6 +126,109 @@ int run(DeviceContext& device, int t, int b, int history, bool padded = false, i
     }
     return failures;
 }
+
+#if NINFER_TARGET_V100
+int prefill_range(int pattern) {
+    auto& device = cuda_environment().context;
+    Fixture f(64, 1, 257, true, KvCacheStorage::BFloat16, false, 16, 2);
+    f.live_limit = 63;
+    f.reset(0, 9);
+    const auto change = [&](std::vector<std::uint16_t>& data, bool query) {
+        for (std::size_t i = 0; i < data.size(); ++i) {
+            if ((data[i] & 0x7f80) == 0x7f80) continue;
+            float value = bf16_to_f32(data[i]);
+            if (pattern < 2) {
+                const int exponent = (pattern == 0 ? 20 : -20) * (query ? 1 : -1);
+                value = std::scalbn(value, exponent);
+            } else if (pattern == 4) {
+                value = std::scalbn(value, query ? -120 : 120);
+            } else if (i % 256 < 2) {
+                // Both rows span more than FP16's exponent range, while matching
+                // dimensions have moderate products and the true logits stay finite.
+                const int exponent = ((i % 256 == 0) == query) ? 30 : -30;
+                value = std::copysign(std::scalbn(1.F, exponent), value);
+            }
+            data[i] = f32_to_bf16(value);
+        }
+    };
+    if (pattern == 3) {
+        // Q is entirely safe for normalized FP16 staging. One key in the first
+        // selected tile has a wider exponent span; later selected tiles remain
+        // ordinary BF16 so this call also exercises returning to the TC route.
+        // Zero Q's first coordinate keeps the extreme key coordinate from
+        // dominating softmax and hiding contributions from those later tiles.
+        for (std::size_t i = 0; i < f.qhost.size(); i += 256)
+            if ((f.qhost[i] & 0x7f80) != 0x7f80) f.qhost[i] = f32_to_bf16(0.F);
+        const int token = 4 * f.ids[0];
+        const int page = f.tables[f.selectors[0] * f.table_stride + token / 64];
+        const auto key = f.keys.offset(0, 0, token % 64, page);
+        f.keys.host[key]     = f32_to_bf16(std::scalbn(1.F, 30));
+        f.keys.host[key + 1] = f32_to_bf16(std::scalbn(1.F, -30));
+    } else {
+        change(f.qhost, true);
+        change(f.keys.host, false);
+    }
+    f.upload();
+    const auto bytes = ops::qsa_sparse_gqa_workspace_capacity_bytes(
+        f.storage, f.q_heads, f.kv_heads, f.bucket, f.B, f.T, f.T,
+        device.execution_view().multiprocessor_count());
+    GuardedDeviceBuffer scratch(std::max<std::size_t>(bytes, 256));
+    MemoryArena arena(scratch.span().subspan(0, std::max<std::size_t>(bytes, 256)));
+    f.launch(arena, device.execution_view());
+    device.synchronize();
+    const auto label = "prefill range pattern=" + std::to_string(pattern);
+    return verify(f, label) + scratch.verify_guards(label) +
+           (arena.used() != 0 || arena.peak_used() > bytes);
+}
+
+int prefill_probabilities(bool underflow) {
+    auto& device = cuda_environment().context;
+    Fixture f(64, 1, 256, true, KvCacheStorage::BFloat16, false, 16, 2);
+    // One complete-block query gives balanced positive/negative V pairs without
+    // a partial tail obscuring the small cancellation residual.
+    f.live_limit = 1;
+    f.reset(0, 9);
+    for (std::size_t i = 0; i < f.qhost.size(); ++i) {
+        if ((f.qhost[i] & 0x7f80) == 0x7f80) continue;
+        f.qhost[i] = f32_to_bf16(i % 256 == 0 ? 1.F : 0.F);
+        f.ghost[i] = f32_to_bf16(0.F);
+    }
+    for (int page : f.dirty_pages)
+        for (int h = 0; h < f.kv_heads; ++h)
+            for (int row = 0; row < 64; ++row) {
+                const auto offset = f.keys.offset(0, h, row, page);
+                if ((f.keys.host[offset] & 0x7f80) == 0x7f80) continue;
+                f.keys.host[offset] =
+                    f32_to_bf16(underflow ? -288.F : row % 2 ? 1.F / 512.F : 0.F);
+                for (int d = 0; d < 256; ++d)
+                    f.values.host[offset + d] =
+                        ninfer::test::qsa::sparse::half(underflow || row % 2 == 0 ? 60000.F : -60000.F);
+            }
+    if (underflow) {
+        // All other weights are exp(-18): a direct half cast loses their
+        // collectively observable contribution. The first key tile must handle
+        // that dynamic range; the following tile has uniformly small weights.
+        const int token = 4 * f.ids[0];
+        const int page = f.tables[f.selectors[0] * f.table_stride + token / 64];
+        for (int h = 0; h < f.kv_heads; ++h) {
+            const auto offset = f.keys.offset(0, h, token % 64, page);
+            f.keys.host[offset] = f32_to_bf16(0.F);
+            std::fill_n(f.values.host.data() + offset, 256, ninfer::test::qsa::sparse::half(0.F));
+        }
+    }
+    f.upload();
+    const auto bytes = ops::qsa_sparse_gqa_workspace_capacity_bytes(
+        f.storage, f.q_heads, f.kv_heads, f.bucket, f.B, f.T, f.T,
+        device.execution_view().multiprocessor_count());
+    GuardedDeviceBuffer scratch(std::max<std::size_t>(bytes, 256));
+    MemoryArena arena(scratch.span().subspan(0, std::max<std::size_t>(bytes, 256)));
+    f.launch(arena, device.execution_view());
+    device.synchronize();
+    const auto label = underflow ? "prefill probability underflow" : "prefill probability residual";
+    return verify(f, label) + scratch.verify_guards(label) +
+           (arena.used() != 0 || arena.peak_used() > bytes);
+}
+#endif
 
 std::size_t packed_partition_oracle(KvCacheStorage storage, int qh, int kh, ContextBucket bucket,
                                     std::span<const int> lengths, int sms);
@@ -1339,6 +1443,34 @@ void add_four_head_storage_cases(OpSuite& suite, KvCacheStorage storage) {
 int main(int argc, char** argv) {
     OpSuite suite;
 #if NINFER_TARGET_V100
+    for (int t : {63, 64, 65}) {
+        suite.add("sparse_gqa/bf16/qwen4/prefill/t" + std::to_string(t), [=] {
+            return run(cuda_environment().context, t, 1, 2051, true, 9, 1.F, true,
+                       KvCacheStorage::BFloat16, t - 1, 16, false, 2);
+        }, {{"format", "bf16"}, {"suite", "qwen4"}});
+    }
+    for (int cap : {0, 512}) {
+        suite.add("sparse_gqa/bf16/qwen4/prefill/cap" + std::to_string(cap), [=] {
+            return run(cuda_environment().context, 64, 1, 2051, false, cap, 1.F, false,
+                       KvCacheStorage::BFloat16, 64, 16, false, 2);
+        }, {{"format", "bf16"}, {"suite", "qwen4"}});
+    }
+    for (int pattern : {0, 1, 2}) {
+        suite.add("sparse_gqa/bf16/qwen4/prefill/range" + std::to_string(pattern),
+                  [=] { return prefill_range(pattern); },
+                  {{"format", "bf16"}, {"suite", "qwen4"}});
+    }
+    suite.add("sparse_gqa/bf16/qwen4/prefill/key_range_then_safe",
+              [] { return prefill_range(3); },
+              {{"format", "bf16"}, {"suite", "qwen4"}});
+    suite.add("sparse_gqa/bf16/qwen4/prefill/bounded_scale_fallback",
+              [] { return prefill_range(4); },
+              {{"format", "bf16"}, {"suite", "qwen4"}});
+    for (bool underflow : {false, true})
+        suite.add(std::string("sparse_gqa/bf16/qwen4/prefill/probability_") +
+                      (underflow ? "underflow" : "residual"),
+                  [=] { return prefill_probabilities(underflow); },
+                  {{"format", "bf16"}, {"suite", "qwen4"}});
     for (const auto [qh, kh] : {std::pair{16, 2}, std::pair{24, 4}}) {
         const auto label = "sparse_gqa/bf16/qwen4/small_query/h" + std::to_string(qh);
         for (int t : {1, 2, 4}) {

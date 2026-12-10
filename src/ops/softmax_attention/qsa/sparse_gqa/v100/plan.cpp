@@ -14,6 +14,9 @@ int sparse_gqa_long_direct_tokens(ContextBucket) { return 0; }
 
 SparseGqaPlan select_sparse_gqa_plan(KvCacheStorage storage, int tokens, int batch,
                                      HeadCounts heads, ContextBucket bucket, int) {
+    if (storage == KvCacheStorage::BFloat16 && batch == 1 && tokens >= 64 &&
+        heads.query == 16 && heads.kv == 2)
+        return {32, 1, SparseGqaInstance::Mma, false};
     if (storage != KvCacheStorage::BFloat16 || batch != 1 || tokens > max_split_queries ||
         heads.query != 16 || heads.kv != 2)
         return direct;
