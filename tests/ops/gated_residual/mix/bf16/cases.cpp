@@ -38,6 +38,20 @@ int run(Weights& weights, std::span<const float> catalog, std::span<const Column
 namespace ninfer::test::hc {
 void add_bf16_mix_cases(OpSuite& suite) {
     using namespace mix::bf16;
+    suite.add("block-mix/bf16/represented-range/injection/m1", [] {
+        Weights w(Kind::Block, mix::bf16::Pattern::Zero);
+        const auto first = std::size_t(kRank) * kTotal;
+        w.down_values[first] = 2.f;
+        w.down_values[first + 1] = -2.f;
+        w.host_down.bits[first] = f32_to_bf16(2.f);
+        w.host_down.bits[first + 1] = f32_to_bf16(-2.f);
+        w.device_down.copy_from_host(w.host_down.bits.data(), w.device_down.bytes());
+        std::vector<float> z(kTotal);
+        z[0] = z[1] = 0x1p127f;
+        const auto expected = mix::bf16::reference(w, z);
+        const auto e = cuda_environment().context.execution_view();
+        return run(w, z, expected, 1, e, false, {}, {}) + w.check();
+    }, {{"format", "bf16"}});
 
     struct Case {
         int columns;
