@@ -1,5 +1,6 @@
 #include "ops/softmax_attention/qsa/sparse_gqa/plan.h"
 #include "ops/softmax_attention/qsa/sparse_gqa/v100/geometry.h"
+#include "ops/softmax_attention/qsa/sparse_gqa/v100/prefill.h"
 
 #include <math_constants.h>
 
@@ -193,6 +194,10 @@ void launch_sparse_gqa_instance(Arguments a, KvCacheStorage, HeadCounts heads, C
                                 CudaExecutionView execution) {
     const dim3 grid(queries, heads.query);
     if constexpr (std::is_same_v<Arguments, SparseGqaArguments>) {
+        if (plan.instance == SparseGqaInstance::Mma) {
+            launch_sparse_gqa_prefill(a, queries, execution);
+            return;
+        }
         if (plan.partial) {
             attend<true>
                 <<<dim3(queries, heads.query, plan.splits), warps * 32, 0, execution.stream()>>>(
