@@ -1,3 +1,4 @@
+#include "ops/common/numeric/fp32_fp16x3.cuh"
 #include "ops/softmax_attention/qsa/sparse_gqa/v100/prefill.h"
 #include "ops/softmax_attention/qsa/sparse_gqa/v100/tensor_tile.cuh"
 
@@ -14,9 +15,9 @@ struct Shared {
     __align__(16) __half keys[key_tile][width + 8];
     float partial[warps][key_tile][heads];
     float weights[heads][key_tile];
-    __align__(16) __half probability[2][heads][key_tile + 8];
+    __align__(16) __half probability[3][heads][key_tile + 8];
     float maximum[heads], mass[heads], decay[heads];
-    float inverse_probability[heads], inverse_residual[heads];
+    float inverse_probability[heads];
     int query_exponent[heads], key_exponent[key_tile];
     int query_unsafe, tile_unsafe, pv_unsafe;
 };
@@ -81,35 +82,20 @@ __device__ void stage_row(const __nv_bfloat16* source, __half* target, int lane,
     if (__any_sync(full, lost) && !lane) atomicExch(unsafe, 1);
 }
 
-__device__ bool normal_or_zero(__half x, float source) {
-    if (source == 0.F) return __half2float(x) == 0.F;
-    const unsigned exponent = __half_as_ushort(x) & 0x7c00u;
-    return exponent != 0 && exponent != 0x7c00u;
-}
-
 __device__ void stage_probability(Shared& s, int h, int lane) {
     const float p = s.weights[h][lane];
     const int ep = staging_exponent(warp_max(p));
-    const bool bounded_p = bounded_exponent(ep);
-    const float scale = bounded_p ? power_of_two(ep) : 0.F;
-    const float scaled = p * scale;
-    const auto high = __float2half_rn(scaled);
-    const float residual = scaled - __half2float(high);
-    const int er = staging_exponent(warp_max(fabsf(residual)));
-    const bool bounded_r = bounded_exponent(er);
-    const float scaled_residual = residual * (bounded_r ? power_of_two(er) : 0.F);
-    const auto low = __float2half_rn(scaled_residual);
-    const bool unsafe = !bounded_p || !bounded_r || !normal_or_zero(high, scaled) ||
-                        !normal_or_zero(low, scaled_residual) ||
-                        (p != 0.F && scaled == 0.F) ||
-                        (residual != 0.F && scaled_residual == 0.F);
-    s.probability[0][h][lane] = high;
-    s.probability[1][h][lane] = low;
-    if (!lane) {
-        s.inverse_probability[h] = bounded_p ? power_of_two(-ep) : 0.F;
-        s.inverse_residual[h] = bounded_r ? power_of_two(-er) : 0.F;
+    if (!bounded_exponent(ep)) {
+        if (!lane) atomicExch(&s.pv_unsafe, 1);
+        return;
     }
-    if (__any_sync(full, unsafe) && !lane) atomicExch(&s.pv_unsafe, 1);
+    const float inverse = power_of_two(-ep);
+    const auto parts = common::pack_fp32_fp16x3(p, power_of_two(ep), inverse);
+    s.probability[0][h][lane] = parts.high;
+    s.probability[1][h][lane] = parts.middle;
+    s.probability[2][h][lane] = parts.low;
+    if (!lane) s.inverse_probability[h] = inverse;
+    if (__any_sync(full, !parts.exact) && !lane) atomicExch(&s.pv_unsafe, 1);
 }
 
 __device__ unsigned pair(__half lo, __half hi) {
@@ -256,16 +242,18 @@ __global__ __launch_bounds__(threads) void prefill(SparseGqaArguments a) {
                 }
             }
         } else {
-            float high[2][8]{}, low[2][8]{};
+            float high[2][8]{}, middle[2][8]{}, low[2][8]{};
 #pragma unroll
             for (int k = 0; k < key_tile; k += 8) {
                 const int h = volta::input_head(lane);
                 const auto ph = *reinterpret_cast<const uint4*>(s.probability[0][h] + k);
-                const auto pl = *reinterpret_cast<const uint4*>(s.probability[1][h] + k);
+                const auto pm = *reinterpret_cast<const uint4*>(s.probability[1][h] + k);
+                const auto pl = *reinterpret_cast<const uint4*>(s.probability[2][h] + k);
 #pragma unroll
                 for (int f = 0; f < 2; ++f) {
                     const auto value = value_fragment(s, warp * 64 + f * 32 + lane, k);
                     volta::key_head_mma(high[f], value, ph);
+                    volta::key_head_mma(middle[f], value, pm);
                     volta::key_head_mma(low[f], value, pl);
                 }
             }
@@ -275,7 +263,7 @@ __global__ __launch_bounds__(threads) void prefill(SparseGqaArguments a) {
                 for (int j = 0; j < 8; ++j) {
                     const int h = volta::output_head(lane, j);
                     const float tile =
-                        fmaf(low[f][j], s.inverse_residual[h], high[f][j]) *
+                        common::combine_fp16x3(high[f][j], middle[f][j], low[f][j]) *
                         s.inverse_probability[h];
                     numerator[f][j] = fmaf(s.decay[h], numerator[f][j], tile);
                 }

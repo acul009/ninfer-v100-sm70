@@ -1,5 +1,6 @@
 #include "ops/common/quant/nvfp4.h"
 #include "ops/common/quant/fp8.cuh"
+#include "ops/common/numeric/fp32_fp16x3.cuh"
 #include "ops/moe/kernels/cuda/block_scaled/nvfp4/resolve.cuh"
 #include "ops/moe/kernels/cuda/launch.h"
 #include "ops/moe/operands.h"
