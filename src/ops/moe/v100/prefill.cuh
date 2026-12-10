@@ -1,7 +1,7 @@
 #pragma once
 
-// Private SM70 gate/up implementation. Included by entry.cu after the SIMT
-// product launcher; down consumes the same FP32 intermediate as before.
+// Private SM70 prefill contractions. Gate/up retains FP32 SwiGLU; down
+// projections stay FP32 through coefficient reduction until the final cast.
 constexpr int prefill_shared_min_tokens = 128;
 constexpr int prefill_routed_min_tokens = 512;
 constexpr int prefill_window = 2048;
@@ -25,6 +25,8 @@ int prefill_slice_tokens(int n, ExpertSubsetKind subset, bool shared) {
 struct PrefillStorage {
     Tensor exponents, safe;
     Tensor counts, offsets, cursors, assignments, jobs;
+    Tensor down_high, down_low, down_exponents, down_safe, down_projection;
+    int down_slots = 0;
 };
 
 template <class Arena>
@@ -39,6 +41,15 @@ PrefillStorage allocate_prefill(Arena& arena, int n, ExpertSubsetKind subset, bo
         s.cursors     = arena.alloc(DType::I32, {E});
         s.assignments = arena.alloc(DType::I32, {K, n});
         s.jobs        = arena.alloc(DType::I32, {E + 1});
+    }
+    const bool routed_down = routed_prefill(n, subset);
+    if (routed_down || shared_prefill(n, shared)) {
+        s.down_slots = routed_down ? K + int(shared) : 1;
+        s.down_high = arena.alloc(DType::FP16, {I, s.down_slots, n});
+        s.down_low = arena.alloc(DType::FP16, {I, s.down_slots, n});
+        s.down_exponents = arena.alloc(DType::I32, {s.down_slots, n});
+        s.down_safe = arena.alloc(DType::I32, {s.down_slots, n});
+        s.down_projection = arena.alloc(DType::FP32, {H, s.down_slots, n});
     }
     return s;
 }
@@ -131,15 +142,16 @@ __global__ void fill_prefill_assignments(Assignments a, kernel::TokenValidity va
         assignments[atomicAdd(cursors + expert, 1)] = assignment;
 }
 
+template <int Width>
 __device__ __forceinline__ __half prefill_weight(Matrix m, int row, int k) {
-    if (m.fp8) return __float2half_rn(common::decode_e4m3(m.fp8[row * H + k]));
-    const unsigned packed = m.packed.codes[(row * H + k) / 2];
+    if (m.fp8) return __float2half_rn(common::decode_e4m3(m.fp8[row * Width + k]));
+    const unsigned packed = m.packed.codes[(row * Width + k) / 2];
     const unsigned code = (packed >> (4 * (k & 1))) & 15;
     unsigned high = __byte_perm(0x3e3c3800u, 0x46444240u, code & 7) & 255;
     high |= (code & 8) << 4;
     const float value = __half2float(__ushort_as_half(static_cast<unsigned short>(high << 8)));
     const float scale = common::decode_e4m3(
-        m.packed.scales[common::nvfp4_scale_byte_offset(row, k / 16, H)]);
+        m.packed.scales[common::nvfp4_scale_byte_offset(row, k / 16, Width)]);
     // E2M1 * finite E4M3FN is exact in FP16 before the bank's matrix divisor:
     // magnitudes are <=2688 and nonzero magnitudes >=2^-10.
     return __float2half_rn(value * scale);
@@ -271,7 +283,7 @@ __global__ void prefill_product_kernel(const BF* x, ExpertMatrixDeviceView bank,
         }
         for (int cell = lane; cell < 16 * prefill_k; cell += 32) {
             const int row = cell / prefill_k, column = cell % prefill_k;
-            weights[warp][row][column] = prefill_weight(m, weight_first + row, k0 + column);
+            weights[warp][row][column] = prefill_weight<H>(m, weight_first + row, k0 + column);
         }
         __syncthreads();
         nvcuda::wmma::load_matrix_sync(input, &activation[0][0], prefill_stride);

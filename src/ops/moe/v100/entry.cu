@@ -193,10 +193,12 @@ __global__ void product(const BF* x, ExpertMatrixDeviceView bank, Matrix shared,
 }
 
 #include "ops/moe/v100/prefill.cuh"
+#include "ops/moe/v100/prefill_down.cuh"
 
+template <bool Projected>
 __global__ void project_down(const float* intermediate, ExpertMatrixDeviceView bank, Matrix shared,
                              Assignments a, kernel::TokenValidity valid, void* output, bool bf16,
-                             bool add) {
+                             bool add, DownProjection projection) {
     const int row = blockIdx.x * warps + threadIdx.x / 32, t = blockIdx.y, idx = t * H + row;
     const bool active = valid.contains(t);
     if (!active && add) return;
@@ -205,17 +207,33 @@ __global__ void project_down(const float* intermediate, ExpertMatrixDeviceView b
     for (int slot = 0; active && slot < a.slots(); ++slot) {
         Matrix m{};
         if (!a.matrix(t, slot, bank, shared, m)) continue;
-        float dot      = 0;
-        const float* x = intermediate + (t * a.slots() + slot) * I;
-        for (int k = 8 * (threadIdx.x % 32); k < I; k += 8 * 32) {
-            float4 lo      = *reinterpret_cast<const float4*>(x + k);
-            float4 hi      = *reinterpret_cast<const float4*>(x + k + 4);
-            float values[] = {lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w};
-            dot            = m.dot8<I>(row, k, values, dot);
+        bool precomputed = false;
+        float contribution = 0.F;
+        if constexpr (Projected) {
+            if (projection.slots > 1 || slot == a.routed_slots) {
+                const int plane = down_plane(t, slot, projection.slots);
+                if (projection.safe[plane]) {
+                    contribution = projection.values[plane * H + row];
+                    // A compensated projection can overflow despite finite hidden.
+                    // This is warp-uniform: each warp owns exactly one output row.
+                    precomputed = isfinite(contribution);
+                }
+            }
+        }
+        if (!precomputed) {
+            float dot = 0.F;
+            const float* x = intermediate + (t * a.slots() + slot) * I;
+            for (int k = 8 * (threadIdx.x % 32); k < I; k += 8 * 32) {
+                float4 lo      = *reinterpret_cast<const float4*>(x + k);
+                float4 hi      = *reinterpret_cast<const float4*>(x + k + 4);
+                float values[] = {lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w};
+                dot            = m.dot8<I>(row, k, values, dot);
+            }
+            contribution = m.scale_dot(sum(dot), row);
         }
         const float coefficient =
             slot == a.routed_slots ? a.shared_coefficients[t] : a.coefficients[t * K + slot];
-        total       = fmaf(m.scale_dot(sum(dot), row), coefficient, total);
+        total       = fmaf(contribution, coefficient, total);
         contributed = true;
     }
     if (threadIdx.x % 32 || (add && !contributed)) return;
@@ -320,9 +338,20 @@ void experts(const Tensor& x, const CudaSwiGLUExperts& weights, ExpertRoutes rou
             shared ? shared_matrix(shared->gate_up.weight) : Matrix{}, a, validity, mid);
         CUDA_CHECK(cudaGetLastError());
     }
-    project_down<<<dim3(H / warps, n), warps * 32, 0, exec.stream()>>>(
-        mid, weights.bank.down, shared ? shared_matrix(shared->down.weight) : Matrix{}, a, validity,
-        out.data, out.dtype == DType::BF16, mode == MoeEpilogue::AddResidual);
+    const auto down = shared ? shared_matrix(shared->down.weight) : Matrix{};
+    if (prefill.down_projection.data) {
+        launch_prefill_down(weights, down, a, validity, prefill, n, mid, exec);
+        const DownProjection projection{
+            static_cast<const float*>(prefill.down_projection.data),
+            static_cast<const int*>(prefill.down_safe.data), prefill.down_slots};
+        project_down<true><<<dim3(H / warps, n), warps * 32, 0, exec.stream()>>>(
+            mid, weights.bank.down, down, a, validity, out.data, out.dtype == DType::BF16,
+            mode == MoeEpilogue::AddResidual, projection);
+    } else {
+        project_down<false><<<dim3(H / warps, n), warps * 32, 0, exec.stream()>>>(
+            mid, weights.bank.down, down, a, validity, out.data, out.dtype == DType::BF16,
+            mode == MoeEpilogue::AddResidual, {});
+    }
     CUDA_CHECK(cudaGetLastError());
 }
 
