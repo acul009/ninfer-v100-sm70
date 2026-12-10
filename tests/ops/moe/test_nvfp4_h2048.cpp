@@ -109,12 +109,15 @@ struct InputPattern {
     float beta;
 };
 
+enum class InputRange { Normal, Large, Wide };
+
 struct Fixture {
     Matrix gu{2 * I, H, false, 211}, down{H, I, false, 533};
     Matrix shared_gu{2 * I, H, true, 111}, shared_down{H, I, true, 515};
     DeviceBuffer control;
     Weight control_weight;
-    std::array<InputPattern, 64> patterns;
+    std::array<InputPattern, 64> patterns, base_patterns;
+    InputRange input_range = InputRange::Normal;
     std::map<std::pair<int, int>, std::vector<double>> references;
     std::vector<int> rows;
 
@@ -163,6 +166,22 @@ struct Fixture {
                 pattern.alpha[j] = std::exp(logits[order[j]] - logits[order[0]]) / denominator;
             }
             pattern.beta = 1. / (1. + std::exp(-2. * pattern.x[E]));
+        }
+        base_patterns = patterns;
+    }
+
+    void set_range(InputRange range) {
+        if (range == input_range) return;
+        patterns = base_patterns;
+        references.clear();
+        input_range = range;
+        if (range == InputRange::Normal) return;
+        // These feature columns do not affect the router's diagonal control.
+        // Large finite inputs require more range than FP16; the fused reference
+        // also produces FP32 SwiGLU intermediates outside FP16's finite domain.
+        for (auto& pattern : patterns) {
+            pattern.x[E + 512] = std::ldexp(1.F, range == InputRange::Large ? 17 : 24);
+            if (range == InputRange::Wide) pattern.x[E + 513] = std::ldexp(1.F, -80);
         }
     }
 
@@ -213,6 +232,7 @@ struct Case {
     LowPrecisionProjection low_precision = LowPrecisionProjection::Both;
     BankEntries bank_entries             = BankEntries::Present;
     bool single_expert                   = false;
+    InputRange input_range               = InputRange::Normal;
 };
 
 ops::MoeProfile profile(const Case& test) {
@@ -244,6 +264,7 @@ std::size_t capacity(const Case& c, const ops::MoeProfile& p, int first, int las
 }
 
 int run(Fixture& f, const Case& c, const std::string& label) {
+    f.set_range(c.input_range);
     const auto p             = profile(c);
     auto& context            = cuda_environment().context;
     const auto execution     = context.execution_view();
@@ -443,7 +464,7 @@ int test_capacity() {
                 const Case c{1, false, complete, true, a4, a4, subset};
                 const auto p = profile(c);
                 for (int boundary :
-                     {2, 9, 12, 16, 17, 33, 49, 128, 256, 257, 512, 1024, 4096, 4097}) {
+                     {2, 9, 12, 16, 17, 33, 49, 128, 256, 257, 512, 1024, 2048, 4096, 4097}) {
                     const int first   = std::max(1, boundary - 2);
                     const auto result = capacity(c, p, first, boundary + 1);
                     for (int t = first; t <= boundary + 1; ++t)
@@ -635,6 +656,39 @@ void add_nvfp4_h2048_cases(OpSuite& suite) {
     add({8200, false, true, true, true, true, ExpertSubsetKind::MaskOnes, DType::BF16,
          MoeEpilogue::Write, true},
         "validity/sliced/write");
+    // Boundaries protect both actual short calls and final short prefill slices.
+    for (int t : {127, 128, 129, 511, 512, 513})
+        add({t, false, true, true, false, false},
+            "complete/prefill-boundary/a16/t" + std::to_string(t));
+    // Independent full-Op checks for a real partial prompt and both sides of
+    // a 2048-token window. Exact T2048 already exists in the broad profile cases.
+    for (int t : {2023, 2047, 2049})
+        add({t, false, true, true, false, false},
+            "complete/prefill-window/a16/t" + std::to_string(t));
+    for (auto range : {InputRange::Large, InputRange::Wide}) {
+        const std::string name = range == InputRange::Large ? "large" : "wide";
+        Case shared_range{129, false, false, true, false, false, ExpertSubsetKind::None,
+                          DType::FP32};
+        shared_range.input_range = range;
+        add(shared_range, "shared/prefill-range/" + name);
+        Case routed_range{513, false, true, true, false, false};
+        routed_range.input_range = range;
+        add(routed_range, "complete/prefill-range/" + name);
+    }
+    add({512, false, true, true, false, false, ExpertSubsetKind::All, DType::BF16,
+         MoeEpilogue::AddResidual, true},
+        "validity/prefill-grouped/residual");
+    // Exercise indexed gate/up and down absence through grouped prefill, not only
+    // the small-token route. T513 also leaves a final one-token slice.
+    for (int t : {512, 513}) {
+        Case absent{t, false, false, true, false, false, ExpertSubsetKind::All, DType::FP32};
+        absent.indexed      = true;
+        absent.bank_entries = BankEntries::Absent;
+        add(absent, "routed/prefill/indexed-absent/t" + std::to_string(t));
+    }
+    Case masked_prefill{512, false, true, true, false, false, ExpertSubsetKind::MaskOnes};
+    masked_prefill.bank_entries = BankEntries::PoisonMasked;
+    add(masked_prefill, "complete/prefill/poisoned-masked-slots");
     catalogue.push_back({prefix + "rejections", {{"format", "nvfp4_h2048"}}});
     suite.add(std::move(catalogue), [cases = std::move(cases)](auto selected) {
         Fixture fixture;
