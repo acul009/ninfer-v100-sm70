@@ -27,7 +27,7 @@ int verify_projection(const gdn_input_conv::Weights& weights, const gdn_input_co
     const int value_rows = p.value_rows(), channels = 2 * p.qk_rows + value_rows;
     // Keep the original 7- and 32-point samples within a denser A4 grid
     // so normwise quantization error is measured across more channels.
-    const int sample_count  = c.policy == ops::LinearPolicy::AllowA4 ? 187 : c.width <= 4 ? 32 : 7;
+    const int sample_count  = c.policy == ops::LinearPolicy::AllowA4 ? 187 : (c.width <= 4 || c.combined) ? 32 : 7;
     const std::string label = std::string(p.name) + " T=" + std::to_string(c.width) +
                               " B=" + std::to_string(c.batch) + " " +
                               gdn_input_conv::policy_name(c.policy);
@@ -180,7 +180,10 @@ int run_record(Weights& weights, const RecordCase& c) {
     launch();
     CUDA_CHECK(cudaStreamSynchronize(stream));
     auto activation_bits = bf16_bits(activation);
-    if (width == 2 || (width == 4 && batch == 8) || width == 9 || width == 10 || width == 16) {
+    // The existing combined T8/B3 case also replays after refreshing device
+    // activations, valid prefixes and source offsets; the T8/B1 case stays eager.
+    if (width == 2 || (width == 4 && batch == 8) ||
+        (c.combined && width == 8 && batch == 3) || width == 9 || width == 10 || width == 16) {
         cudaGraph_t graph;
         cudaGraphExec_t executable;
         CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal));

@@ -1,4 +1,6 @@
 #include "support.h"
+#include "control_regression.h"
+#include "ninfer/ops/gdn_input_conv.h"
 
 using namespace ninfer;
 using namespace ninfer::test;
@@ -91,6 +93,17 @@ std::vector<SnapshotCase> cases(Profile p) {
             result.back().combined = true;
             result.back().graph    = true;
         }
+#if NINFER_TARGET_V100
+        batch(1, 3, {1, 0, 1}, 1851U);
+        result.back().combined = true;
+        result.back().graph = true;
+        result.back().full_reference = true;
+        result.back().alias_last_snapshot = true;
+        batch(1, 1, {0}, 1852U, Policy::AllowA8);
+        result.back().combined = true;
+        result.back().graph = true;
+        result.back().full_reference = true;
+#endif
         batch(4, 2, {4, 2}, 1831U);
         batch(8, 4, {8, 0, 7, 3}, 1832U, Policy::AllowA8);
         result.back().graph = true;
@@ -187,6 +200,36 @@ int snapshot_capacity_contract() {
             ++failures;
         } catch (const std::invalid_argument&) {}
     }
+    const ops::ProjectionProfile joint_input{
+        {QType::FP8_E4M3FN_ROW_BF16, 12288, 2048, ops::LinearPolicy::A16Only,
+         QuantLayout::RowScale}, {}};
+    const ops::ProjectionProfile joint_control{
+        {QType::BF16, 64, 2048, ops::LinearPolicy::A16Only, QuantLayout::Contiguous}, {}};
+    for (const int batch : {1, 3, 32, 33}) {
+        std::size_t peak = 0;
+        for (int last = 1; last <= 16; ++last) {
+            const auto one = ops::gdn_input_proj_conv_control_workspace_capacity_bytes(
+                joint_input, joint_control, batch, last, last);
+            peak = std::max(peak, one);
+            if (ops::gdn_input_proj_conv_control_workspace_capacity_bytes(
+                    joint_input, joint_control, batch, 1, last) != peak) {
+                std::cerr << "joint GDN capacity missed an interior route high-water\n";
+                ++failures;
+            }
+        }
+        if (batch <= 32)
+            for (const int width : {1, 2, 4, 8})
+                if (ops::gdn_input_proj_conv_control_workspace_capacity_bytes(
+                        joint_input, joint_control, batch, width, width) != 0) {
+                    std::cerr << "joint native GDN unexpectedly requires scratch\n";
+                    ++failures;
+                }
+    }
+    try {
+        (void)ops::gdn_input_proj_conv_control_workspace_capacity_bytes(
+            joint_input, joint_control, 1, 1, 17);
+        ++failures;
+    } catch (const std::invalid_argument&) {}
     // Q8 is supported by the V100 materialized projection used by DFlash2.
     failures += ops::gdn_input_proj_conv_snapshot_workspace_capacity_bytes(
                     q8_capacity_weights, 1, 1, 1) == 0;
@@ -379,5 +422,11 @@ int main(int argc, char** argv) {
             return failures + weights.preserved();
         });
     }
+#if NINFER_TARGET_V100
+    for (int width : {1})
+        for (int fixture : {0, 1, 2, 3, 4})
+            suite.add("gdn_input_snapshot/control-full-formula/t" + std::to_string(width) +
+                      "/f" + std::to_string(fixture), [=] { return run_control_extreme(width, fixture); });
+#endif
     return suite.main(argc, argv);
 }

@@ -57,6 +57,60 @@ __device__ __forceinline__ float dot(const __nv_bfloat16* input, const void* wei
     return total;
 }
 
+// One native FP8 row per warp, sixteen code bytes per lane. A code pack
+// is widened once and reused across the token tile. The lane-zero results are
+// row-scaled FP32 contractions; the output owner still performs recovery and
+// its complete epilogue. False leaves totals untouched for the existing route.
+template <int Tokens>
+__device__ __forceinline__ bool try_fp8_tile_dot16(
+    const __nv_bfloat16* input, const std::uint8_t* codes, const __nv_bfloat16* scales,
+    std::int64_t row, int columns, float (&totals)[Tokens]) {
+    static_assert(Tokens >= 1 && Tokens <= 4);
+    const auto* row_codes = codes + row * columns;
+    if (columns <= 0 || columns % 16 ||
+        reinterpret_cast<std::uintptr_t>(row_codes) % 16 ||
+        reinterpret_cast<std::uintptr_t>(input) % 16)
+        return false;
+    const int lane = threadIdx.x % 32;
+    float even[Tokens]{}, odd[Tokens]{};
+    for (std::int64_t k = lane * 16; k < columns; k += 32 * 16) {
+        const uint4 packed = common::load_vec<uint4>(row_codes + k);
+        const unsigned words[4]{packed.x, packed.y, packed.z, packed.w};
+        uint4 activation[Tokens][2];
+#pragma unroll
+        for (int t = 0; t < Tokens; ++t) {
+            const auto* x = input + std::int64_t(t) * columns + k;
+            activation[t][0] = common::load_vec<uint4>(x);
+            activation[t][1] = common::load_vec<uint4>(x + 8);
+        }
+#pragma unroll
+        for (int group = 0; group < 4; ++group) {
+            float weights[4];
+            decode_fp8_quad(words[group], weights);
+#pragma unroll
+            for (int t = 0; t < Tokens; ++t) {
+                const uint4 a = activation[t][group / 2];
+                const unsigned lo = group % 2 == 0 ? a.x : a.z;
+                const unsigned hi = group % 2 == 0 ? a.y : a.w;
+                even[t] = fmaf(weights[0], __uint_as_float(lo << 16), even[t]);
+                odd[t] = fmaf(weights[1], __uint_as_float(lo & 0xffff0000u), odd[t]);
+                even[t] = fmaf(weights[2], __uint_as_float(hi << 16), even[t]);
+                odd[t] = fmaf(weights[3], __uint_as_float(hi & 0xffff0000u), odd[t]);
+            }
+        }
+    }
+    const float scale = __bfloat162float(scales[row]);
+#pragma unroll
+    for (int t = 0; t < Tokens; ++t) {
+        float value = even[t] + odd[t];
+#pragma unroll
+        for (int step = 16; step; step /= 2)
+            value += __shfl_down_sync(0xffffffffu, value, step);
+        totals[t] = value * scale;
+    }
+    return true;
+}
+
 // Only the output-owning lane calls this recovery. The representable answer
 // may be finite even if FP32 overflows before cancellation or row scaling.
 static __device__ __noinline__ float fp8_projection_wide(const __nv_bfloat16* input,

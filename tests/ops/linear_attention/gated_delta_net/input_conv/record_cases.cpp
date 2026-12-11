@@ -1,4 +1,5 @@
 #include "support.h"
+#include "control_regression.h"
 
 using namespace ninfer;
 using namespace ninfer::test;
@@ -36,6 +37,16 @@ std::vector<RecordCase> cases(Profile p) {
         for (int t = 2; t <= (NINFER_TARGET_SPARK ? 8 : 7); ++t)
             result.push_back({t, 1, {t - 1}, 1900U + t, Policy::AllowA8, true});
         result.push_back({3, 2, {3, 0}, 1941U, Policy::AllowA8, true});
+#if NINFER_TARGET_V100
+        // Joint native windows: mixed/zero valid rows still write physical
+        // controls and Z; the public record contract leaves invalid tails unspecified.
+        result.push_back({2, 3, {2, 0, 1}, 1951U, Policy::A16Only, true});
+        result.push_back({4, 8, {4, 0, 3, 1, 0, 2, 4, 1}, 1952U, Policy::AllowA8, true});
+        result.push_back({8, 3, {8, 0, 5}, 1953U, Policy::A16Only, true});
+        result.push_back({8, 1, {0}, 1954U, Policy::AllowA8, true});
+        // Legal public extents outside the joint candidate use native fallback.
+        result.push_back({9, 2, {9, 0}, 1955U, Policy::A16Only, true});
+#endif
         result.push_back({2, 32, ragged(2, 32), 1942U, Policy::AllowA8, true});
         result.push_back({16, 9, ragged(16, 9), 1943U, Policy::AllowA8, true});
         if (NINFER_TARGET_SPARK) result.push_back({4, 16, ragged(4, 16), 1944U, Policy::A16Only});
@@ -144,5 +155,11 @@ int main(int argc, char** argv) {
             return failures + weights.preserved();
         });
     }
+#if NINFER_TARGET_V100
+    for (int width : {2, 8})
+        for (int fixture : {0, 1, 2, 3, 4})
+            suite.add("gdn_input_record/control-full-formula/t" + std::to_string(width) +
+                      "/f" + std::to_string(fixture), [=] { return run_control_extreme(width, fixture); });
+#endif
     return suite.main(argc, argv);
 }

@@ -8,6 +8,7 @@ target_sources(ninfer_ops PRIVATE
 )
 
 if(NINFER_TARGET STREQUAL "v100")
+  target_sources(ninfer_ops PRIVATE "${CMAKE_CURRENT_LIST_DIR}/v100/control.cu")
   return()
 endif()
 

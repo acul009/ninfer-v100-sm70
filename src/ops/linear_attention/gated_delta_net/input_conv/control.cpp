@@ -4,6 +4,9 @@
 #include "ops/linear_attention/gated_delta_net/input_conv/workspace.h"
 #include "ops/common/host/operands.h"
 #include "ops/linear_attention/gated_delta_net/input_conv/fp8/control_launch.h"
+#if NINFER_TARGET_V100
+#include "ops/linear_attention/gated_delta_net/input_conv/v100_control.h"
+#endif
 
 namespace ninfer::ops {
 namespace input = detail::gdn_input;
@@ -18,6 +21,23 @@ std::size_t gdn_input_proj_conv_control_workspace_capacity_bytes(const Projectio
         throw std::invalid_argument(
             "GDN input and control projections require the same input width");
     input::validate_batch_interval(input::Publication::Snapshot, batch, first, last);
+#if NINFER_TARGET_V100
+    if (last >= 2)
+        input::validate_batch_interval(input::Publication::Record, batch, std::max(2, first), last);
+    // The joint route has no scratch. Scan every public width: its native
+    // fallback is non-monotone across the specialized short windows.
+    std::size_t joint_need = 0;
+    for (int tokens = first; tokens <= last; ++tokens) {
+        if (input::v100::joint_control_supported(input_weights, control_weights, {tokens, batch}))
+            continue;
+        const auto publication = tokens == 1 ? input::Publication::Update : input::Publication::Record;
+        joint_need = std::max(joint_need, input::convolution_capacity(
+                                             input_weights, publication, batch, tokens, tokens));
+        joint_need = std::max(joint_need, ctrl::capacity(control_weights, false,
+                                                       batch * tokens, batch * tokens));
+    }
+    return joint_need;
+#else
     std::size_t need = 0;
     if (first == 1)
         need = input::convolution_capacity(input_weights, input::Publication::Update, batch, 1, 1);
@@ -25,6 +45,7 @@ std::size_t gdn_input_proj_conv_control_workspace_capacity_bytes(const Projectio
         need = std::max(need, input::convolution_capacity(input_weights, input::Publication::Record,
                                                           batch, std::max(2, first), last));
     return std::max(need, ctrl::capacity(control_weights, false, batch * first, batch * last));
+#endif
 }
 
 void gdn_input_proj_conv_control(const Tensor& x, const ProjectionWeights& weights,
@@ -52,7 +73,13 @@ void gdn_input_proj_conv_control(const Tensor& x, const ProjectionWeights& weigh
     const auto plan = input::select_conv_plan(input_weights, batch);
     const auto control_plan =
         ctrl::select_projection_plan(control_weights.geometry, batch.columns());
-    const auto bytes =
+#if NINFER_TARGET_V100
+    const bool native_joint = input::v100::joint_control_supported(
+        input_weights, control_weights.geometry, batch);
+#else
+    constexpr bool native_joint = false;
+#endif
+    const auto bytes = native_joint ? 0 :
         std::max(input::workspace_bytes(input_weights, plan.projection, batch.columns(),
                                         dst && plan.materialized()),
                  ctrl::workspace_bytes(control_weights.geometry, control_plan, batch.columns()));
@@ -88,7 +115,12 @@ void gdn_input_proj_conv_control(const Tensor& x, const ProjectionWeights& weigh
                                       op);
         }
     }
-#if !NINFER_TARGET_V100
+#if NINFER_TARGET_V100
+    if (native_joint)
+        return input::v100::launch_joint_control(
+            x, *input_weights.first, conv, source, destination, valid, out,
+            *control_weights.first, control, batch, execution.stream());
+#else
     if (plan.kernel == input::ConvKernel::Fp8Fused && input_weights.geometry.input_rows == 2048)
         return detail::gdn_fp8_n12288_k2048::launch_control(
             x, *input_weights.first, conv, source, destination, valid, out, *control_weights.first,
