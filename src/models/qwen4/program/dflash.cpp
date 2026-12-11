@@ -101,11 +101,37 @@ void RankProgramImpl::prepare_dflash() {
     prepare_main();
 }
 
+void RankProgramImpl::prepare_lookup() {
+    auto& f = *compute;
+    const auto& work = std::get<SpeculativeWork>(f.request.work.operation);
+    const auto width = work.speculative->verify_width;
+    // These owned rows outlive Host PLE producers. The original Work rows keep
+    // their anchor-only meaning for state/ledger commit.
+    if (f.lookup_inputs.empty()) {
+        f.lookup_inputs.assign(f.rows.begin(), f.rows.end());
+        auto& ids = f.lookup_inputs.front().ids;
+        ids.insert(ids.end(), work.copied_ids.begin(), work.copied_ids.end());
+    }
+    if (!ple_driver.require(f.ple, f.request.ticket, f.lookup_inputs, width, f.physical.rows))
+        return;
+    f.verify = VerifyRound{width, work.draft_extents};
+    f.tokens = width;
+    prepare_main_inputs(f.rows, width);
+    const auto& io = resources.buffers();
+    auto* proposals = static_cast<TokenId*>(host_tensor(io.speculative->drafts).data);
+    std::fill_n(proposals, shape.draft_tokens, f.rows.front().ids.front());
+    std::copy(work.copied_ids.begin(), work.copied_ids.end(), proposals);
+    install_decode(dimension(f.physical.rows));
+    prepare_verify_ids(f.batch, dimension(shape.draft_tokens));
+    ple_driver.lookup(f.batch, nullptr);
+    prepare_main();
+}
+
 void RankProgramImpl::accept_forward(int batch, int width, int steps) {
     if (parameters.draft)
         accept_dflash(batch, width, steps);
     else
-        accept_mtp(batch, width);
+        accept_target(batch, width);
 }
 
 void RankProgramImpl::accept_dflash(int batch, int width, int steps) {

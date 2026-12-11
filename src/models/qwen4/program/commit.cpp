@@ -213,4 +213,34 @@ void RankProgramImpl::execute_dflash_commit(int batch, int width, bool count_tok
     update_decode_counts(width, batch, record_counts, count_tokens);
 }
 
+void RankProgramImpl::commit_lookup(const Commit& commit) {
+    auto& f = *compute;
+    const auto& io = resources.buffers();
+    const auto row = [&](const TensorRegion& r) { return device_tensor(r).slice(0, 0, 1); };
+    const auto& decision = commit.rows.front();
+    if (!decision.accepted) return;
+    *static_cast<std::int32_t*>(host_tensor(io.batch.accepted_columns).data) =
+        dimension(decision.accepted);
+    const bool count_tokens = f.rows.front().sampling.presence_penalty != 0 ||
+                              f.rows.front().sampling.frequency_penalty != 0;
+    *static_cast<std::int32_t*>(host_tensor(io.batch.count_columns).data) =
+        count_tokens ? dimension(decision.accepted) : 0;
+    *static_cast<std::int32_t*>(host_tensor(*io.lookup_last_columns).data) =
+        dimension(decision.accepted) - 1;
+    *static_cast<std::int64_t*>(host_tensor(io.commit_destination_offsets).data) =
+        decision.states.at(parameters.profile->local.rank).destination;
+    copy_bytes_async(io.commit_ingress.bind(resources.persistent()),
+        resources.ingress().subspan(io.commit_ingress.offset - io.host_region.offset,
+                                    io.commit_ingress.bytes), cuda);
+    const auto width = dimension(f.tokens);
+    auto main = resources.main_batch(width, 1, shape.max_context);
+    main.destination_offsets = row(io.commit_destination_offsets);
+    if (width > 1) fold_main(width, 1, main, row(io.batch.accepted_columns));
+    const auto sample = packed_tensor(io.pending_sample,
+        {dimension(parameters.profile->config.text.hidden), width, 1});
+    ops::scatter_batch_columns(sample, row(*io.lookup_last_columns),
+        resources.states->sample_hidden(main.destination_offsets), cuda);
+    update_decode_counts(width, 1, {}, count_tokens);
+}
+
 } // namespace ninfer::models::qwen4::detail

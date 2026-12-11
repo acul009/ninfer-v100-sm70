@@ -36,6 +36,7 @@ struct LoadOptions {
     [[nodiscard]] std::string_view speculative_component() const noexcept {
         switch (speculative) {
         case SpeculativeBackend::None:
+        case SpeculativeBackend::ContextLookup:
             return {};
         case SpeculativeBackend::Mtp:
             return "mtp";

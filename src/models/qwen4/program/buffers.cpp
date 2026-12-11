@@ -55,7 +55,8 @@ BufferLayout plan_buffers(LayoutBuilder& b, const Config& c, const EngineOptions
     const auto batch     = dimension(o.max_concurrency);
     const auto sequence  = execution::sequence_parallel_policy(ranks);
     const auto width =
-        dimension(c.mtp || c.draft ? std::uint64_t(o.speculative.draft_tokens) + 1 : 1);
+        dimension(c.mtp || c.draft || o.speculative.backend == SpeculativeBackend::ContextLookup
+                      ? std::uint64_t(o.speculative.draft_tokens) + 1 : 1);
     const auto positions = dimension(std::max<std::uint64_t>(chunk, std::uint64_t(batch) * width));
     const auto tensor    = [&](DType dtype, std::initializer_list<std::int32_t> shape,
                             const char* label) { return b.add_tensor(dtype, shape, 256, label); };
@@ -104,6 +105,10 @@ BufferLayout plan_buffers(LayoutBuilder& b, const Config& c, const EngineOptions
     if (width > 1) {
         out.speculative.emplace().extents = rows();
         last_ingress                      = out.speculative->extents;
+        if (o.speculative.backend == SpeculativeBackend::ContextLookup) {
+            out.speculative->drafts = tensor(DType::I32, {width - 1, batch}, "copied candidates");
+            last_ingress = out.speculative->drafts;
+        }
     }
     if (c.draft) {
         auto& draft         = out.dflash.emplace();
@@ -134,6 +139,8 @@ BufferLayout plan_buffers(LayoutBuilder& b, const Config& c, const EngineOptions
         last_commit                     = out.mtp->history_base_positions;
     }
     if (out.dflash) last_commit = out.dflash->last_columns = rows();
+    if (o.speculative.backend == SpeculativeBackend::ContextLookup)
+        last_commit = out.lookup_last_columns.emplace(rows());
     out.commit_ingress        = {out.commit_destination_offsets.region.offset,
                                  last_commit.region.offset + last_commit.region.bytes -
                                      out.commit_destination_offsets.region.offset,
@@ -197,7 +204,8 @@ BufferLayout plan_buffers(LayoutBuilder& b, const Config& c, const EngineOptions
     if (out.speculative) {
         auto& spec      = *out.speculative;
         spec.verify_ids = tensor(DType::I32, {width * batch}, "verify IDs");
-        spec.drafts     = c.draft ? tensor(DType::I32, {width - 1, batch}, "DFlash2 proposals")
+        if (o.speculative.backend != SpeculativeBackend::ContextLookup)
+            spec.drafts     = c.draft ? tensor(DType::I32, {width - 1, batch}, "DFlash2 proposals")
                                   : tensor(DType::I32, {batch, width - 1}, "MTP proposals");
         out.gdn_records = plan_gdn_replay_records(
             b, {static_cast<std::int32_t>(c.text.gdn_layers), batch, width,
@@ -352,7 +360,11 @@ void select_buffer_rows(BufferLayout& out, const BufferLayout& backing, std::uin
     out.batch.sampling_positions = row();
     if (out.sampling)
         out.sampling = plane(DType::I32, {static_cast<int>(sizeof(ops::SamplingConfig) / 4), n});
-    if (out.speculative) out.speculative->extents = row();
+    if (out.speculative) {
+        out.speculative->extents = row();
+        if (out.lookup_last_columns)
+            out.speculative->drafts = plane(DType::I32, {int(width - 1), n});
+    }
     if (out.dflash) {
         out.dflash->valid_columns = row();
         out.dflash->proposal_rows = row();
@@ -387,6 +399,7 @@ void select_buffer_rows(BufferLayout& out, const BufferLayout& backing, std::uin
         out.mtp->history_base_positions = row();
     }
     if (out.dflash) out.dflash->last_columns = row();
+    if (out.lookup_last_columns) out.lookup_last_columns = row();
     out.commit_ingress = {commit_begin, layout.end() - commit_begin, alignof(void*)};
     if (layout.end() > backing.commit_ingress.offset + backing.commit_ingress.bytes)
         throw std::logic_error("Qwen4 control view exceeds its backing");

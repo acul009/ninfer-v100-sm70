@@ -641,6 +641,8 @@ void validate_target_options(const execution::ModelProfile& profile, DeviceConte
                                         std::to_string(kDFlashDecodeMaximumDrafts) + "]");
         }
         break;
+    case SpeculativeBackend::ContextLookup:
+        throw std::invalid_argument("context lookup is not supported by Qwen3.5");
     case SpeculativeBackend::DSpark:
         throw std::invalid_argument("DSpark speculative backend is not supported by Qwen3.5");
     }

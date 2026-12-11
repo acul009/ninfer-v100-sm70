@@ -548,12 +548,28 @@ void test_swa_and_dspark_options(const Files& files) {
     });
 }
 
+void test_lookup_options() {
+    const auto parsed = parse({"ninfer", "m.ninfer", "--prompt", "hi", "--spec", "lookup",
+        "--draft-tokens", "7", "--proposal-head", "full", "--spec-length-policy", "fixed",
+        "--no-cuda-graph"});
+    require(parsed.launch.engine.speculative.backend == ninfer::SpeculativeBackend::ContextLookup &&
+            parsed.launch.engine.speculative.draft_tokens == 7 && !parsed.launch.engine.use_cuda_graph,
+            "explicit lookup configuration was not retained");
+    (void)rejection([&] { parse({"ninfer", "m.ninfer", "--prompt", "hi", "--spec", "lookup",
+        "--draft-tokens", "0"}); });
+    (void)rejection([&] { parse({"ninfer", "m.ninfer", "--prompt", "hi", "--spec", "lookup",
+        "--draft-tokens", "16"}); });
+    (void)rejection([&] { parse({"ninfer", "m.ninfer", "--prompt", "hi", "--spec", "lookup",
+        "--draft-tokens", "3", "--proposal-head", "optimized"}); });
+}
+
 } // namespace
 
 int main() {
     try {
         Files files;
         test_arguments();
+        test_lookup_options();
         test_ple_placement(files);
         test_speculative_length_policy(files);
         test_memory_headroom(files);

@@ -62,6 +62,7 @@ struct ComputeFrame {
     std::optional<ple::Ticket> ple;
     std::optional<VerifyRound> verify;
     std::optional<PackedPrefill> packed;
+    std::vector<WorkRow> lookup_inputs;
     std::unique_ptr<execution::TextRun> run;
     models::TargetGraphBody* graph = nullptr;
     std::optional<speculative::RoundRoute> graph_route;
@@ -116,6 +117,8 @@ public:
     void prepare_forward();
     void prepare_mtp();
     void prepare_dflash();
+    void prepare_lookup();
+    void commit_lookup(const Commit&);
     [[nodiscard]] execution::DFlashRun dflash_run(int batch, ops::ContextBucket, int steps);
     void dflash_forward(int batch, ops::ContextBucket, int steps,
                         const execution::DraftSubmit& = {});
@@ -166,7 +169,7 @@ public:
     [[nodiscard]] Tensor draft_output_ids(std::uint32_t step, std::int32_t batch);
     void sample_forward(std::int32_t batch, bool first_token);
     void accept_forward(int batch, int width, int proposal_columns);
-    void accept_mtp(int batch, int width);
+    void accept_target(int batch, int width);
     [[nodiscard]] Vocabulary vocabulary();
     void copy_sample_result(std::int32_t batch, bool verify, bool first_token = false);
     [[nodiscard]] execution::BatchView mtp_inputs(const MtpBatchLayout&, std::span<const WorkRow>,

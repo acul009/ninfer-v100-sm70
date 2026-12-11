@@ -1,6 +1,7 @@
 #include "models/qwen4/session/internal.h"
 
 #include "models/common/speculative/growth.h"
+#include "models/common/speculative/context_lookup.h"
 
 #include <algorithm>
 
@@ -195,8 +196,9 @@ Session::start_decode_round(std::span<const SequenceHandle> members,
         const auto& options = p.definition->options();
         const bool adaptive_length =
             p.shape.draft_tokens && selection.uses_adaptive_length(p.shape.length_policy);
+        const bool lookup = p.shape.speculative == SpeculativeBackend::ContextLookup;
         const bool measure_cost =
-            p.shape.draft_tokens && (adaptive_length || selection.budgets.empty());
+            !lookup && p.shape.draft_tokens && (adaptive_length || selection.budgets.empty());
         std::vector<speculative::RoundMember> limits;
         std::vector<speculative::AdaptiveRowInput> adaptive;
         std::vector<std::uint32_t> frontiers;
@@ -215,9 +217,12 @@ Session::start_decode_round(std::span<const SequenceHandle> members,
                 throw std::logic_error("decode row is not executable");
             s.membership_mark = mark;
             const auto room        = p.shape.max_context - f - 1;
-            const bool can_propose = options.mtp() ? f != 0 : p.shape.draft_tokens <= room;
+            const bool can_propose = options.mtp() ? f != 0 : (lookup || p.shape.draft_tokens <= room);
+            const bool lookup_allowed = !lookup || (s.request->lookup_eligibility ==
+                detail::RequestPlan::LookupEligibility::Eligible &&
+                (constrained.empty() || !constrained[b]));
             const auto hard =
-                can_propose ? std::min({p.shape.draft_tokens, selection.draft_budget(b), room})
+                can_propose && lookup_allowed ? std::min({p.shape.draft_tokens, selection.draft_budget(b), room})
                             : 0U;
             limits.push_back({0, hard, hard});
             if (measure_cost) frontiers.push_back(f);
@@ -236,8 +241,21 @@ Session::start_decode_round(std::span<const SequenceHandle> members,
         const auto n     = static_cast<std::uint32_t>(members.size());
         const auto shape = p.plan.batches->decode(n, n);
         const auto path  = p.plan.decode_path;
-        tx.round = selection.select(p.shape.length_policy, shape, path, p.plan.decode_routes.get(),
-                                    p.cost_model, limits, adaptive, p.shape.max_context);
+        std::vector<TokenId> copied_ids;
+        if (lookup) {
+            auto& s = p.sequence(members.front());
+            // Fixed private search bounds; Work owns the returned committed IDs.
+            const auto match = speculative::find_context_continuation(
+                s.request->prompt.token_ids, s.ledger.generated(), 16,
+                limits.front().granted_limit, 262144);
+            if (match.count) s.ledger.copy(match.source, match.source + match.count, copied_ids);
+            const std::array requested{static_cast<std::uint32_t>(copied_ids.size())};
+            tx.round = speculative::DecodeRoundPlan::select(p.shape.speculative,
+                p.shape.draft_tokens, 1, shape, path, p.plan.decode_routes.get(), limits, requested);
+        } else {
+            tx.round = selection.select(p.shape.length_policy, shape, path, p.plan.decode_routes.get(),
+                                        p.cost_model, limits, adaptive, p.shape.max_context);
+        }
         if (!tx.round) return {};
         if (p.shape.draft_tokens) {
             tx.could_speculate.reserve(limits.size());
@@ -246,7 +264,7 @@ Session::start_decode_round(std::span<const SequenceHandle> members,
         if (measure_cost)
             tx.cost_query = speculative::CostQuery::from_plan(options.speculative, *tx.round,
                                                               frontiers, p.shape.max_context);
-        tx.record_online_cost = selection.record_online_cost;
+        tx.record_online_cost = !lookup && selection.record_online_cost;
         prepared              = true;
         const auto extents    = tx.round->verify_drafts();
         for (std::size_t b = 0; b < members.size(); ++b) growth[b].prepare(extents[b]);
@@ -266,7 +284,8 @@ Session::start_decode_round(std::span<const SequenceHandle> members,
         if (tx.round->route().width > 1) {
             tx.kind        = Kind::Speculative;
             work.operation = SpeculativeWork{
-                tx.rows, {extents.begin(), extents.end()}, shape, std::move(geometry)};
+                tx.rows, {extents.begin(), extents.end()}, shape, std::move(geometry),
+                std::move(copied_ids)};
         } else {
             ForwardWork ordinary{ForwardKind::Ordinary, SampleKind::NextToken, tx.rows};
             ordinary.shape       = shape;

@@ -63,6 +63,14 @@ EngineOptions options(const execution::ModelProfile& profile, const EngineOption
         o.max_context > profile.config.text.max_context)
         throw std::invalid_argument(
             "execution options differ from selected Qwen4 components or domain");
+    if (o.speculative.backend == SpeculativeBackend::ContextLookup) {
+        if (!o.speculative.draft_tokens || o.speculative.draft_tokens > 15 ||
+            o.speculative.proposal_head != ProposalHead::Full || o.use_cuda_graph ||
+            o.speculative.length_policy != SpeculativeLengthPolicy::Fixed ||
+            o.max_concurrency != 1 || profile.local.size != 1)
+            throw std::invalid_argument(
+                "Qwen4 lookup requires full head, 1..15 drafts, fixed length, eager and one lane/rank");
+    }
     if (o.speculative.backend == SpeculativeBackend::None) {
         if (o.speculative.draft_tokens || o.speculative.proposal_head != ProposalHead::Full)
             throw std::invalid_argument(

@@ -63,6 +63,7 @@ struct BufferLayout {
     TensorRegion anchors;
     LayoutRegion ingress, commit_ingress, host_region;
     TensorRegion commit_destination_offsets;
+    std::optional<TensorRegion> lookup_last_columns;
     TensorRegion prefill_sample;
     std::optional<TensorRegion> prefill_conditioning;
     std::optional<PackedInputLayout> packed_main, packed_history;

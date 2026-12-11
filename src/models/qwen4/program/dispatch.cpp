@@ -69,7 +69,9 @@ void RankProgramImpl::advance_compute() {
         switch (f.phase) {
         case ComputePhase::Prepare:
             if (std::holds_alternative<SpeculativeWork>(f.request.work.operation)) {
-                if (parameters.draft)
+                if (shape.speculative == SpeculativeBackend::ContextLookup)
+                    prepare_lookup();
+                else if (parameters.draft)
                     prepare_dflash();
                 else
                     prepare_mtp();
@@ -216,10 +218,11 @@ void RankProgramImpl::finish_result() {
         row.processed = f.verify ? 0 : f.rows[b].ids.size();
         row.drafts    = f.verify ? f.verify->extents[b] : 0;
         if (top1) row.target_top1_probability = top1[b];
-        for (std::uint32_t step = 0; step < row.drafts; ++step) {
-            const auto index = head_columns ? b * head_columns + step : step * f.physical.rows + b;
-            row.draft_confidences.push_back(confidence[index]);
-        }
+        if (shape.speculative != SpeculativeBackend::ContextLookup)
+            for (std::uint32_t step = 0; step < row.drafts; ++step) {
+                const auto index = head_columns ? b * head_columns + step : step * f.physical.rows + b;
+                row.draft_confidences.push_back(confidence[index]);
+            }
         if (sampled && !f.packed) {
             const auto count = counts ? counts[b] : 1;
             if (count < 1 || static_cast<std::uint32_t>(count) > row.drafts + 1)
@@ -262,8 +265,10 @@ void RankProgramImpl::commit(runtime::ExecutionTicket ticket, runtime::CommandSe
     if (shape.draft_tokens && (f.verify || (forward && forward->kind == ForwardKind::Ordinary))) {
         if (parameters.draft)
             commit_dflash(commit);
-        else
+        else if (parameters.mtp)
             commit_mtp(commit);
+        else
+            commit_lookup(commit);
     } else if (const auto* work = std::get_if<ForwardWork>(&f.request.work.operation);
                work && work->sample != SampleKind::None) {
         if (work->kind == ForwardKind::Ordinary) {

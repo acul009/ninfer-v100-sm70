@@ -37,6 +37,8 @@ struct RequestPlan {
     std::vector<CapturePoint> captures;
     std::shared_ptr<const qwen::VisionExecutionInput> vision;
     ResolvedSamplingParameters sampling;
+    enum class LookupEligibility { Eligible, Sampling, Penalties, ThinkingBudget };
+    LookupEligibility lookup_eligibility = LookupEligibility::Sampling;
     bool reuse = true;
 
     [[nodiscard]] bool can_checkpoint(std::uint32_t frontier) const;

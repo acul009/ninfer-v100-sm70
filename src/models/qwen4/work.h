@@ -78,6 +78,8 @@ struct SpeculativeWork {
     std::vector<std::uint32_t> draft_extents;
     PhysicalBatchShape shape;
     std::shared_ptr<const SpeculativeExecutionGeometry> speculative;
+    // ContextLookup only: owned committed-corpus candidates for the single row.
+    std::vector<TokenId> copied_ids;
 };
 
 struct ResidencyBinding {

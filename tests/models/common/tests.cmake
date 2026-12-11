@@ -79,3 +79,7 @@ ninfer_add_test(ninfer_decode_graph_suite_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_decode_graph_suite.cu"
   LIBRARIES ninfer_model_execution ninfer_core)
 set_tests_properties(ninfer_decode_graph_suite_test PROPERTIES SKIP_RETURN_CODE 77 LABELS "gpu")
+
+# Pure host proposal search; deliberately no Model/Core/CUDA link dependency.
+ninfer_add_test(ninfer_context_lookup_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_context_lookup.cpp")

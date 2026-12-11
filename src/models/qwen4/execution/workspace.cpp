@@ -191,7 +191,7 @@ WorkspacePlan plan_workspace(const ModelProfile& p, const EngineOptions& o, std:
             std::max(out.prefill, body(p, o, 1, chunk, 1, true, false, sm_count, offload, true));
     for (std::uint32_t b = 1; b <= o.max_concurrency; ++b) {
         out.ordinary = std::max(out.ordinary, body(p, o, 1, 1, b, false, false, sm_count, offload));
-        if (p.mtp || p.draft)
+        if (p.mtp || p.draft || o.speculative.backend == SpeculativeBackend::ContextLookup)
             out.verify = std::max(out.verify, body(p, o, 2, o.speculative.draft_tokens + 1, b,
                                                    false, false, sm_count, offload));
         if (p.mtp) {
@@ -227,7 +227,7 @@ WorkspacePlan plan_workspace(const ModelProfile& p, const EngineOptions& o, std:
             out.finish = std::max(out.finish, Vocabulary::workspace_bytes(
                                                   vocab, o.max_concurrency, Vocabulary::candidates,
                                                   ops::CandidateFormat::KeysWithLse, distributed));
-            if (p.mtp)
+            if (p.mtp || o.speculative.backend == SpeculativeBackend::ContextLookup)
                 out.finish = std::max(out.finish,
                                       Vocabulary::workspace_bytes(
                                           vocab, o.max_concurrency, Vocabulary::greedy_candidates,

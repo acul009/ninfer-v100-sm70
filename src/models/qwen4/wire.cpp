@@ -224,6 +224,7 @@ void encode_work(Encoder& out, const Work& work, const VisionInputBindings& inpu
                 out.u32(v.shape.attention_rows);
                 rows(out, v.rows, rank);
                 integers(out, v.draft_extents);
+                integers(out, v.copied_ids);
                 decode_route(out, *v.speculative);
             } else if constexpr (std::is_same_v<T, ContextWork>) {
                 out.u8(3);
@@ -276,6 +277,7 @@ Work decode_work(Decoder& in, const VisionInputBindings& inputs) {
     case 2: {
         const PhysicalBatchShape shape{in.u32(), in.u32()};
         SpeculativeWork v{rows(in, rank), integers<std::uint32_t>(in), shape};
+        v.copied_ids = integers<TokenId>(in);
         std::uint64_t positions = v.rows.size();
         for (auto n : v.draft_extents) positions += n;
         v.speculative  = decode_route(in, shape, positions);

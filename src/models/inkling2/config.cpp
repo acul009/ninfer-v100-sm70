@@ -262,6 +262,8 @@ std::uint64_t VisionConfig::merge_width() const {
 }
 
 Config parse_config(const artifact::Directory& directory, const LoadOptions& options) {
+    if (options.speculative == SpeculativeBackend::ContextLookup)
+        throw ArtifactError("Inkling2 does not support context lookup");
     if (options.mtp()) throw ArtifactError("Inkling2 has no MTP component; use DSpark");
     if (options.dflash() || options.dflash2())
         throw ArtifactError("Inkling2 has no DFlash component; use DSpark");

@@ -75,6 +75,14 @@ RequestBasePlan Session::plan_request(qwen::PreparedPrompt&& prompt,
                           : FinishReason::ContextCapacity,
                       plan->reuse};
     plan->sampling = options.sampling;
+    // Request policy is frozen here; live grammar eligibility is supplied by the
+    // Frontend at each round. A thinking budget may introduce forced controls.
+    using Eligibility = detail::RequestPlan::LookupEligibility;
+    plan->lookup_eligibility = options.thinking.budget ? Eligibility::ThinkingBudget
+        : options.sampling.temperature != 0 ? Eligibility::Sampling
+        : (options.sampling.presence_penalty != 0 || options.sampling.frequency_penalty != 0)
+            ? Eligibility::Penalties : Eligibility::Eligible;
+
     plan->domain   = (static_cast<std::uint32_t>(p.shape.kv_storage) << 16U) |
                      (static_cast<std::uint32_t>(p.shape.linear_state_dtype) << 24U);
     for (const auto& item : input.vision_items) plan->media.push_back({&item});

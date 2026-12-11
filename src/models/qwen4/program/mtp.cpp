@@ -375,7 +375,7 @@ void RankProgramImpl::align_packed_mtp() {
         resources.workspace, cuda, parallel ? &*parallel : nullptr);
 }
 
-void RankProgramImpl::accept_mtp(std::int32_t batch, std::int32_t width) {
+void RankProgramImpl::accept_target(std::int32_t batch, std::int32_t width) {
     const auto& io  = resources.buffers();
     const auto& spec = *io.speculative;
     auto logits =

@@ -154,7 +154,67 @@ void work_contract() {
     spec.validate(hits, rt::FrameKind::Compute);
 }
 
-// Drive the production Session through result, commit and retirement without device weights.
+// Validate copied Work, result and commit metadata without device weights.
+void lookup_work_contract() {
+    auto spec = contract();
+    spec.shape.max_concurrency = 1;
+    spec.shape.draft_tokens = 7;
+    spec.shape.speculative = SpeculativeBackend::ContextLookup;
+    spec.shape.length_policy = SpeculativeLengthPolicy::Fixed;
+    spec.batches = std::make_shared<const models::BatchExecutionPlan>(
+        models::make_batch_execution_spec(1, 1, false));
+    const std::array<models::speculative::RoundMember, 1> limits{{{0, 7, 7}}};
+    const std::array extents{3U};
+    const auto round = models::speculative::DecodeRoundPlan::select(
+        SpeculativeBackend::ContextLookup, 7, 1, {1, 1}, ExecutionPath::Eager, nullptr, limits, extents);
+    q4::WorkRow row;
+    row.member = {{1, 1}, {{0}, 1}};
+    row.states = {{0, {0, 256}}};
+    row.main_table = {0, 0, 1};
+    row.main_frontier = row.sampling_position = 20;
+    row.ids = {5};
+    q4::SpeculativeWork operation{{row}, {3}, {1, 1},
+        std::make_shared<const SpeculativeExecutionGeometry>(round.geometry(ExecutionPath::Eager)),
+        {7, 8, 9}};
+    q4::Work work{{}, operation};
+    spec.validate(work, rt::FrameKind::Compute);
+    q4::ComputeResult result{{{.drafts = 3, .accepted_drafts = 3, .tokens = {7, 8, 9, 10}}}};
+    for (unsigned count = 0; count <= 4; ++count) {
+        q4::Commit commit{{{row.member, row.states, count, count < 4, count == 0}}};
+        spec.validate(work, result, commit);
+    }
+    auto invented_confidence = result;
+    invented_confidence.rows.front().draft_confidences = {0, 0, 0};
+    const q4::Commit complete{{{row.member, row.states, 4}}};
+    rejects<std::invalid_argument>([&] { spec.validate(work, invented_confidence, complete); },
+                                   "lookup result invented learned confidence");
+    const auto invalid = [&](auto mutate) {
+        auto bad = work;
+        mutate(std::get<q4::SpeculativeWork>(bad.operation));
+        rejects<std::invalid_argument>([&] { spec.validate(bad, rt::FrameKind::Compute); },
+                                        "invalid copied Work was accepted");
+    };
+    invalid([](auto& op) { op.copied_ids.pop_back(); });
+    invalid([](auto& op) { op.copied_ids[0] = 257; });
+    invalid([](auto& op) { op.rows[0].constrained = true; });
+    invalid([](auto& op) { op.rows[0].sampling.temperature = .5f; });
+    invalid([](auto& op) { op.rows[0].sampling.presence_penalty = 1; });
+#if NINFER_ENABLE_DISTRIBUTED
+    q4::VisionInputBindings vision;
+    distributed::wire::Encoder encoder;
+    q4::encode_work(encoder, work, vision, 0);
+    const auto bytes = std::move(encoder).take();
+    require(bytes.size() <= spec.payload_capacity(1).compute_work,
+            "copied candidates exceeded their wire reservation");
+    distributed::wire::Decoder decoder(bytes);
+    const auto decoded = q4::decode_work(decoder, vision);
+    decoder.finish();
+    spec.validate(decoded, rt::FrameKind::Compute);
+    require(std::get<q4::SpeculativeWork>(decoded.operation).copied_ids == operation.copied_ids,
+            "wire lost copied candidate ownership");
+#endif
+}
+
 class Executor final : public rt::Executor<q4::ExecutionTypes> {
 public:
     explicit Executor(q4::WorkContract contract)
@@ -552,6 +612,7 @@ int main(int argc, char** argv) {
     try {
         require(argc == 2, "expected a synthetic definition path");
         work_contract();
+        lookup_work_contract();
         const artifact::Reader reader(argv[1]);
         const auto definition = q4::read_definition(reader);
         mixed_session(definition);

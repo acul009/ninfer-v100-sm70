@@ -9,6 +9,7 @@
 namespace ninfer::product {
 
 [[nodiscard]] inline SpeculativeBackend parse_speculative_backend(std::string_view value) {
+    if (value == "lookup") { return SpeculativeBackend::ContextLookup; }
     if (value == "none") { return SpeculativeBackend::None; }
     if (value == "mtp") { return SpeculativeBackend::Mtp; }
     if (value == "dflash") { return SpeculativeBackend::DFlash; }
@@ -19,6 +20,8 @@ namespace ninfer::product {
 
 [[nodiscard]] inline const char* speculative_backend_name(SpeculativeBackend backend) noexcept {
     switch (backend) {
+    case SpeculativeBackend::ContextLookup:
+        return "lookup";
     case SpeculativeBackend::None:
         return "none";
     case SpeculativeBackend::Mtp:
@@ -58,6 +61,11 @@ inline void validate_speculative_cli_options(const SpeculativeOptions& options) 
             throw std::invalid_argument("nonzero drafts or an optimized proposal head require an "
                                         "enabled speculative backend");
         }
+        return;
+    case SpeculativeBackend::ContextLookup:
+        if (!options.draft_tokens || options.draft_tokens > 15 ||
+            options.proposal_head != ProposalHead::Full)
+            throw std::invalid_argument("--spec lookup requires 1..15 drafts and the full head");
         return;
     case SpeculativeBackend::Mtp:
         if (options.draft_tokens == 0 || options.draft_tokens > 5) {

@@ -62,7 +62,7 @@ static_assert(SpeculativeLengthPolicy{} == SpeculativeLengthPolicy::Adaptive);
 
 struct SpeculativeOptions {
     SpeculativeBackend backend = SpeculativeBackend::None;
-    // Startup-fixed K: MTP 1..5; DFlash and DFlash2 1..15; DSpark 1..7 (query width K+1).
+    // Startup-fixed K: MTP 1..5; DFlash/DFlash2/lookup 1..15; DSpark 1..7 (query width K+1).
     std::uint32_t draft_tokens = 0;
     ProposalHead proposal_head = ProposalHead::Full;
     SpeculativeLengthPolicy length_policy = SpeculativeLengthPolicy::Adaptive;

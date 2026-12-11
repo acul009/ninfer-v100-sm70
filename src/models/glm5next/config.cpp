@@ -167,6 +167,8 @@ std::uint64_t VisionConfig::merge_width() const {
 }
 
 Config parse_config(const artifact::Directory& directory, const LoadOptions& options) {
+    if (options.speculative == SpeculativeBackend::ContextLookup)
+        throw ArtifactError("GLM5Next does not support context lookup");
     if (options.dflash()) throw ArtifactError("GLM5Next has no DFlash component");
     if (options.dspark()) throw ArtifactError("GLM5Next has no DSpark component");
     try {

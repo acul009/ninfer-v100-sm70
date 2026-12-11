@@ -192,8 +192,9 @@ std::uint64_t GdnConfig::conv_channels() const {
 }
 
 Config parse_config(const artifact::Directory& directory, const LoadOptions& options) {
-    if (options.speculative != SpeculativeBackend::None && !options.mtp() && !options.dflash2())
-        throw ArtifactError("Qwen4 supports MTP and DFlash2 speculation");
+    if (options.speculative != SpeculativeBackend::None && !options.mtp() && !options.dflash2() &&
+        options.speculative != SpeculativeBackend::ContextLookup)
+        throw ArtifactError("Qwen4 supports MTP, DFlash2 and context lookup speculation");
     try {
         if (resolve_architecture(directory) != Architecture::Qwen4)
             throw ArtifactError("expected Qwen4 text architecture");

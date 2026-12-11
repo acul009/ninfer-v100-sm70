@@ -256,6 +256,27 @@ void optional_growth() {
             "optional rights did not transfer to both histories");
     rejects([&] { grant_windows(directory, std::span{growth}.first(1), rows); });
 }
+void copy_target_rounds() {
+    const std::array<RoundMember, 1> rows{{{0, 7, 7}}};
+    for (const auto depth : {0U, 1U, 3U, 7U}) {
+        const std::array requested{depth};
+        const auto plan = DecodeRoundPlan::select(Backend::ContextLookup, 7, 1, {1, 1},
+            ExecutionPath::Eager, nullptr, rows, requested);
+        require(plan.route().width == depth + 1 && plan.route().mtp_steps == 0 &&
+                plan.route().head_columns == 0 && plan.valid_target_tokens() == depth + 1 &&
+                !plan.route().graph_entry, "copy target route allocated neural proposal work");
+    }
+    const std::array<RoundMember, 1> partial_room{{{0, 2, 2}}};
+    const std::array shortened{2U};
+    const auto near_limit = DecodeRoundPlan::select(Backend::ContextLookup, 7, 1, {1, 1},
+        ExecutionPath::Eager, nullptr, partial_room, shortened);
+    require(near_limit.route().width == 3 && near_limit.verify_drafts().front() == 2,
+            "lookup required its configured maximum instead of the granted Context room");
+    const std::array bad{8U};
+    rejects([&] { (void)DecodeRoundPlan::select(Backend::ContextLookup, 7, 1, {1, 1},
+        ExecutionPath::Eager, nullptr, rows, bad); });
+}
+
 } // namespace
 
 int main() {
@@ -265,6 +286,7 @@ int main() {
             for (unsigned k : {1U, 4U, 9U, 15U}) check_routes(backend, k);
         for (unsigned k : {1U, 3U, 7U}) check_routes(Backend::DSpark, k);
         check_routes(Backend::None, 0);
+        copy_target_rounds();
         invalid_rounds();
         narrow_block_routes();
         optional_growth();

@@ -57,10 +57,10 @@ constexpr FieldSpec kFields[] = {
      Scope::Generation, ConfigurationUnit::Bytes},
     {Field::CostPresets, "context_cache.cost_presets", "--context-cost-presets", "", "FILE",
      "Context-cost JSON overrides; empty uses built-in defaults."},
-    {Field::SpecBackend, "speculative.backend", "--spec", "", "none|mtp|dflash|dflash2|dspark",
+    {Field::SpecBackend, "speculative.backend", "--spec", "", "none|mtp|dflash|dflash2|dspark|lookup",
      "Speculative backend; none resets drafts, proposal head, and length policy."},
     {Field::DraftTokens, "speculative.draft_tokens", "--draft-tokens", "", "N",
-     "MTP: 1..5; DFlash/DFlash2: 1..15; DSpark: 1..7 (default 7); none: 0."},
+     "MTP: 1..5; DFlash/DFlash2/lookup: 1..15; DSpark: 1..7 (default 7); none: 0."},
     {Field::ProposalHead, "speculative.proposal_head", "--proposal-head", "", "full|optimized",
      "Proposal head representation."},
     {Field::SpecLengthPolicy, "speculative.length_policy", "--spec-length-policy", "",
@@ -393,7 +393,7 @@ FieldValue parse_field_value(Field field, const RawValue& value, bool command_li
     case Field::PlePlacement:
         return enumeration(value, {"auto", "host", "disk"});
     case Field::SpecBackend:
-        return enumeration(value, {"none", "mtp", "dflash", "dflash2", "dspark"});
+        return enumeration(value, {"none", "mtp", "dflash", "dflash2", "dspark", "lookup"});
     case Field::ProposalHead:
         return enumeration(value, {"full", "optimized"});
     case Field::SpecLengthPolicy:

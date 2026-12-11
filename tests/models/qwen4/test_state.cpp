@@ -104,6 +104,29 @@ void controls() {
     }
 }
 
+void lookup_controls() {
+    EngineOptions options;
+    options.max_concurrency = 1;
+    options.speculative = {SpeculativeBackend::ContextLookup, 7, ProposalHead::Full,
+                           SpeculativeLengthPolicy::Fixed};
+    const auto c = config(false);
+    LayoutBuilder builder;
+    const auto backing = q4::plan_buffers(builder, c, options, 128, 128, c.text.gdn, 128, 1, true);
+    require(backing.speculative && backing.gdn_records && backing.lookup_last_columns &&
+            !backing.mtp && !backing.dflash && !backing.pending_conditioning,
+            "lookup reserved a neural backend or omitted Main verification records");
+    auto view = backing;
+    q4::select_buffer_rows(view, backing, 1);
+    const auto candidates = view.speculative->drafts.region;
+    require(candidates.offset >= view.ingress.offset &&
+            candidates.offset + candidates.bytes <= view.ingress.offset + view.ingress.bytes &&
+            view.lookup_last_columns->region.offset >= view.commit_ingress.offset &&
+            view.lookup_last_columns->region.offset + view.lookup_last_columns->region.bytes <=
+                view.commit_ingress.offset + view.commit_ingress.bytes &&
+            view.decode.max_positions == 8 && view.sampled_ids->shape[0] == 8,
+            "lookup candidates or commit columns escaped their owned ingress");
+}
+
 void image(DeviceContext& device, bool mtp,
            LinearStateDType linear_state_dtype = LinearStateDType::Float32) {
     const auto layout = q4::plan_state_image(config(mtp), config(mtp).text.gdn, linear_state_dtype);
@@ -240,6 +263,7 @@ void cache(DeviceContext& device, KvCacheStorage storage, std::uint32_t layers,
 int main(int argc, char** argv) {
     try {
         controls();
+        lookup_controls();
         binding_contract();
         {
             const auto c    = config(false);

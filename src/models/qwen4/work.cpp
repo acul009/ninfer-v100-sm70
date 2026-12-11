@@ -143,7 +143,7 @@ runtime::WorkPayloadCapacity WorkContract::payload_capacity(std::uint32_t rank_c
         std::max({payload(1, chunk, 20 * chunk),
                   header + context::ragged_write_action_capacity(batch, pools, chunk) + 136 +
                       batch * 210 + 20 * chunk,
-                  payload(batch, width, 16) + route_bytes,
+                  payload(batch, width, 16) + route_bytes + 8 + 4 * shape.draft_tokens,
                   payload(batch, control_token_limit, 8ULL * control_token_limit)});
     const auto context = header + context::action_batch_capacity() + 128 + 88 +
                          TokenCounts::encoded_capacity(public_tokens) + 16 * batch;
@@ -348,6 +348,16 @@ void WorkContract::validate(const Work& work, runtime::FrameKind kind) const {
                 if (shape.purpose != EnginePurpose::Generation || !shape.draft_tokens ||
                     operation.draft_extents.size() != rows.size())
                     throw std::invalid_argument("Qwen4 speculative work is unavailable");
+                const bool lookup = shape.speculative == SpeculativeBackend::ContextLookup;
+                if (lookup) {
+                    if (rows.size() != 1 || operation.copied_ids.size() != operation.draft_extents[0] ||
+                        rows[0].constrained || rows[0].sampling.temperature != 0 ||
+                        rows[0].sampling.presence_penalty != 0 || rows[0].sampling.frequency_penalty != 0)
+                        throw std::invalid_argument("invalid Qwen4 copied proposal contract");
+                    tokens(operation.copied_ids, public_tokens);
+                } else if (!operation.copied_ids.empty()) {
+                    throw std::invalid_argument("copied proposals require the lookup backend");
+                }
                 bool any = false;
                 for (std::size_t i = 0; i < rows.size(); ++i) {
                     const auto extent = operation.draft_extents[i];
@@ -487,7 +497,9 @@ void WorkContract::validate_commit(const Work& work, std::span<const RowResult> 
             const bool top1 =
                 forward && forward->sample == SampleKind::NextToken && shape.draft_tokens;
             const auto valid = [](float p) { return p >= 0.0f && p <= 1.0f; };
-            if (output.drafts != drafts || output.draft_confidences.size() != drafts ||
+            const auto confidence_count =
+                shape.speculative == SpeculativeBackend::ContextLookup ? 0U : drafts;
+            if (output.drafts != drafts || output.draft_confidences.size() != confidence_count ||
                 !std::ranges::all_of(output.draft_confidences, valid) ||
                 output.target_top1_probability.has_value() != top1 ||
                 (top1 && !valid(*output.target_top1_probability)))
