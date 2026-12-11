@@ -1,4 +1,5 @@
 #include "ops/linear/v100/prefill_cases.h"
+#include "ops/linear/v100/native_rows_cases.h"
 #include "ops/linear/projection/runner.h"
 #include "ops/linear/add/runner.h"
 #include "ops/linear/swiglu/runner.h"
@@ -11,6 +12,7 @@ int main(int argc, char** argv) {
     constexpr auto fp8 = QType::FP8_E4M3FN_ROW_BF16;
     linear_suite::Suite suite;
     dense_prefill::add_cases(suite);
+    native_fp8_rows::add_cases(suite);
     std::vector<linear::Invocation> calls{{1, linear::CallForm::A16Convenience},
                                           {2},
                                           {5, linear::CallForm::Policy, Policy::AllowA8, true},

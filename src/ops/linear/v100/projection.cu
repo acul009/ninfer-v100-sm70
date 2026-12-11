@@ -2,6 +2,7 @@
 #include "ops/linear/v100/dot.cuh"
 #include "ops/linear/v100/fp8_token_tile.cuh"
 #include "ops/linear/v100/fp8_prefill.cuh"
+#include "ops/linear/v100/fp8_native_rows.cuh"
 #include "ops/linear/v100/q4_dot.cuh"
 #include "ops/linear/v100/q8_dot.cuh"
 
@@ -68,6 +69,7 @@ void validate_projection_profile(QType format, int rows, int columns) {
 void project_rows(const Tensor& x, const Weight& w, int first_row, const Tensor& out,
                   cudaStream_t stream, const Tensor* bias, ProjectionOutput mode, float limit) {
     if (dense_prefill::try_launch(x, w, first_row, out, stream, bias, mode)) return;
+    if (native_rows::try_launch(x, w, first_row, out, stream, bias, mode, limit)) return;
     const dim3 grid((static_cast<unsigned>(out.ne[0]) + warps - 1) / warps,
                     std::min(x.ne[1], 65535));
     auto launch = [&]<QType Format, ProjectionOutput Mode>() {
