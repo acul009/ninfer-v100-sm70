@@ -143,5 +143,17 @@ inline void add_cases(linear_suite::Suite& suite) {
     const std::array<linear::Invocation, 1> long_prefill{{{2023}}};
     linear::add_shape(suite, fp8, linear::ActivationRecipe::Hashed, linear_weights::make_fp8_weight,
                       {2048, 4096, 2539U, linear::Comparison::Sampled, true, long_prefill});
+
+    // Production Tensor Core geometries with complete/tail prefill blocks. Keep
+    // the independent represented-input oracle and existing A16 criterion.
+    const std::array<linear::Invocation, 3> pipeline_calls{{
+        {129, linear::CallForm::Policy, a16, true}, {255}, {4097}}};
+    for (const auto& shape : {std::pair{8192, 2048}, std::pair{4096, 2048},
+                              std::pair{2048, 4096}}) {
+        linear::add_shape(suite, fp8, linear::ActivationRecipe::Hashed,
+                          linear_weights::make_fp8_weight,
+                          {shape.first, shape.second, 2579U, linear::Comparison::Sampled,
+                           true, pipeline_calls});
+    }
 }
 } // namespace ninfer::test::dense_prefill

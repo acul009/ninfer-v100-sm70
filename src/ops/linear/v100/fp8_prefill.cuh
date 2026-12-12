@@ -16,6 +16,25 @@ constexpr int depth_tile = 32;
 constexpr int shared_stride = depth_tile + 8;
 constexpr int threads = 128;
 
+// Keep the next native weight tile in registers while the current shared
+// operands are consumed. The caller only prefetches a complete valid K tile.
+struct WeightTile {
+    unsigned codes[4];
+};
+
+__device__ __forceinline__ void load_weight_tile(
+    WeightTile& tile, const std::uint8_t* weights, int depth,
+    int first_output, int first_row, int k) {
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int i = threadIdx.x + j * threads;
+        const int row = i / (depth_tile / 4);
+        const int column = (i % (depth_tile / 4)) * 4;
+        tile.codes[j] = common::load_vec<unsigned>(
+            weights + std::int64_t(first_row + first_output + row) * depth + k + column);
+    }
+}
+
 __device__ __forceinline__ unsigned stage_input(unsigned bf16, bool& unsafe) {
     // BF16 * 2^8 is exactly representable as a normal half for original
     // exponents -22..7. Signed zeros are exact. Recompute other inputs from
@@ -56,35 +75,42 @@ __global__ void project_prefill(const __nv_bfloat16* input, const std::uint8_t* 
     // Every thread always stages the same token rows. Accumulate rare outlier
     // bits in registers and combine them just once after all HMMA work.
     unsigned unsafe = 0;
+    WeightTile current{};
+    load_weight_tile(current, weights, depth, first_output, first_row, 0);
     for (int k = 0; k < depth; k += depth_tile) {
-        for (int i = threadIdx.x; i < token_tile * depth_tile / 4; i += threads) {
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            const int i = threadIdx.x + j * threads;
             const int token = i / (depth_tile / 4);
             const int column = (i % (depth_tile / 4)) * 4;
             uint2 packed{};
-            if (first_token + token < tokens) {
+            if (first_token + token < tokens)
                 packed = common::load_vec<uint2>(
                     input + std::int64_t(first_token + token) * depth + k + column);
-            }
             bool bad = false;
             const unsigned lo = stage_pair(packed.x, bad);
             const unsigned hi = stage_pair(packed.y, bad);
             *reinterpret_cast<uint2*>(&a[token][column]) = make_uint2(lo, hi);
             if (bad) unsafe |= 1u << token;
         }
-        for (int i = threadIdx.x; i < row_tile * depth_tile / 4; i += threads) {
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int i = threadIdx.x + j * threads;
             const int row = i / (depth_tile / 4);
             const int column = (i % (depth_tile / 4)) * 4;
-            const unsigned packed = common::load_vec<unsigned>(
-                weights + std::int64_t(first_row + first_output + row) * depth + k + column);
             float decoded[4];
-            decode_fp8_quad(packed, decoded);
-            // Every finite E4M3FN value is exactly representable as a normal
-            // half or zero, including E4M3FN subnormals. Apply BF16 row scales in FP32.
+            decode_fp8_quad(current.codes[j], decoded);
+            // Every finite E4M3FN value is exactly normal-half representable
+            // or zero. Row scaling and exceptional finish remain in FP32/FP64.
             auto* target = reinterpret_cast<__half2*>(&b[row][column]);
             target[0] = __floats2half2_rn(decoded[0], decoded[1]);
             target[1] = __floats2half2_rn(decoded[2], decoded[3]);
         }
         __syncthreads();
+        WeightTile next{};
+        const bool has_next = k + depth_tile < depth;
+        if (has_next)
+            load_weight_tile(next, weights, depth, first_output, first_row, k + depth_tile);
 #pragma unroll
         for (int inner = 0; inner < depth_tile; inner += 16) {
             wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> weight;
@@ -97,6 +123,7 @@ __global__ void project_prefill(const __nv_bfloat16* input, const std::uint8_t* 
             }
         }
         __syncthreads();
+        if (has_next) current = next;
     }
     if (unsafe) atomicOr(&unsafe_tokens, unsafe);
 #pragma unroll
