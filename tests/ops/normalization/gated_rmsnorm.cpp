@@ -429,6 +429,28 @@ void add_gated_rmsnorm_cases(ninfer::test::OpSuite& suite) {
         add(Gate::Sigmoid, ("D128/H24 pattern" + std::to_string(int(pattern))).c_str(),
             {{128, 24, 6, 8}, 7000U, 4.F, false, true, pattern});
     for (Gate kind : {Gate::Silu, Gate::Sigmoid}) {
+#if NINFER_TARGET_V100
+        // Actual GDN output projection: full fused formula, unchanged A16
+        // criterion. Cover the new prefill crossover and its previous region.
+        const std::string v100_prefix = std::string("gated_rmsnorm_linear/v100_prefill_crossover32/") +
+                                        gate_name(kind) + "/fp8_n2048_h32/";
+        for (int tokens : {32, 63, 128}) {
+            const bool graph = tokens == 32;
+            suite.add(v100_prefix + "t" + std::to_string(tokens),
+                      [=] {
+                          return gated_linear_fp8_case(kind, 2048, 32, tokens,
+                                                       ops::LinearPolicy::A16Only, false, graph);
+                      },
+                      {{"suite", "v100_prefill_crossover32"},
+                       {"execution", graph ? "graph" : "eager"}});
+        }
+        suite.add(v100_prefix + "tiny_gain_t32",
+                  [=] {
+                      return gated_linear_fp8_case(kind, 2048, 32, 32,
+                                                   ops::LinearPolicy::A16Only, true);
+                  },
+                  {{"suite", "v100_prefill_crossover32"}, {"execution", "eager"}});
+#endif
 #if NINFER_TARGET_RTX5090 || NINFER_TARGET_SPARK
         constexpr int first_a8 = NINFER_TARGET_SPARK ? 33 : 25;
         for (int tokens : {1, first_a8 - 1, first_a8, 64})

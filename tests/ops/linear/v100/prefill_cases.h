@@ -146,7 +146,8 @@ inline void add_cases(linear_suite::Suite& suite) {
 
     // Production Tensor Core geometries with complete/tail prefill blocks. Keep
     // the independent represented-input oracle and existing A16 criterion.
-    const std::array<linear::Invocation, 3> pipeline_calls{{
+    const std::array<linear::Invocation, 6> pipeline_calls{{
+        {31}, {32, linear::CallForm::Policy, a16, true}, {63},
         {129, linear::CallForm::Policy, a16, true}, {255}, {4097}}};
     for (const auto& shape : {std::pair{8192, 2048}, std::pair{4096, 2048},
                               std::pair{2048, 4096}}) {

@@ -163,7 +163,7 @@ __global__ void project_prefill(const __nv_bfloat16* input, const std::uint8_t* 
 inline bool try_launch(const Tensor& x, const Weight& w, int first_row, const Tensor& out,
                        cudaStream_t stream, const Tensor* bias, ProjectionOutput mode) {
     const int tokens = x.ne[1], rows = out.ne[0];
-    if (tokens < 128 || tokens > 65535 * token_tile || w.qtype != QType::FP8_E4M3FN_ROW_BF16 ||
+    if (tokens < 32 || tokens > 65535 * token_tile || w.qtype != QType::FP8_E4M3FN_ROW_BF16 ||
         bias || mode != ProjectionOutput::Bf16)
         return false;
     const bool input_projection = w.k == 2048 && (rows == 8192 || rows == 4096);
