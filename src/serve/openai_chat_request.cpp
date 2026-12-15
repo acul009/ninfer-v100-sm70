@@ -632,7 +632,9 @@ void apply_allowed_tools(const Json& config, GenerationRequest& output) {
                 "custom tool output",
                 "tool_choice", "tool_type_not_supported");
         }
-        const std::string name = require_function_name(item, "tool_choice");
+        const Json& function =
+            item.contains("function") ? item.at("function") : item;
+        const std::string name = require_function_name(function, "tool_choice");
         const bool declared =
             std::any_of(output.tools.begin(), output.tools.end(),
                         [&](const ToolDefinition& tool) { return tool.name == name; });
