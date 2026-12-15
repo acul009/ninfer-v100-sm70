@@ -109,7 +109,7 @@ struct InputPattern {
     float beta;
 };
 
-enum class InputRange { Normal, Large, Wide };
+enum class InputRange { Normal, Large, Wide, SingleUnsafe };
 
 struct Fixture {
     Matrix gu{2 * I, H, false, 211}, down{H, I, false, 533};
@@ -176,6 +176,12 @@ struct Fixture {
         references.clear();
         input_range = range;
         if (range == InputRange::Normal) return;
+        if (range == InputRange::SingleUnsafe) {
+            // Reserve pattern 32 as a copy of pattern 0 with unchanged routes.
+            patterns[32] = patterns[0];
+            patterns[32].x[E + 513] = std::ldexp(1.F, -80);
+            return;
+        }
         // These feature columns do not affect the router's diagonal control.
         // Large finite inputs require more range than FP16; the fused reference
         // also produces FP32 SwiGLU intermediates outside FP16's finite domain.
@@ -280,7 +286,8 @@ int run(Fixture& f, const Case& c, const std::string& label) {
         for (int r = 0; r < t / width; ++r) valid[r] = t == 1 ? 1 : r % (width + 1);
     }
     for (int token = 0; token < t; ++token) {
-        const int index = (token % 32) + (c.hotspot ? 32 : 0);
+        const int index = token == 0 && c.input_range == InputRange::SingleUnsafe
+            ? 32 : (token % 32) + (c.hotspot ? 32 : 0);
         pattern[token]  = index;
         const auto& in  = f.patterns[index];
         std::copy(in.x.begin(), in.x.end(), x.begin() + token * H);
@@ -375,7 +382,9 @@ int run(Fixture& f, const Case& c, const std::string& label) {
                               (c.subset == ExpertSubsetKind::MaskOnes && mask[e]) ||
                               (c.subset == ExpertSubsetKind::MaskZeros && !mask[e]));
         };
-        const int step = std::max(1, t / 24);
+        const bool every_token = c.validity || c.input_range == InputRange::SingleUnsafe ||
+                                 c.bank_entries == BankEntries::Absent;
+        const int step = every_token ? 1 : std::max(1, t / 24);
         for (int token = 0; token < t; ++token) {
             if (c.validity && token % width >= valid[token / width]) {
                 const auto bits = c.epilogue == MoeEpilogue::Write ? 0 : f32_to_bf16(residual);
@@ -403,7 +412,15 @@ int run(Fixture& f, const Case& c, const std::string& label) {
                 expected.push_back(ref[r]);
             }
         }
-        if (got.empty()) return 0; // The exact invalid-token checks covered the entire output.
+        if (c.validity) {
+            std::size_t live = 0;
+            for (int columns : valid) live += columns;
+            if (got.size() != live * f.rows.size() || (live && got.empty())) {
+                std::cerr << label << ": incomplete live-token reference coverage\n";
+                return 1;
+            }
+            if (!live) return 0; // Every inactive word was checked above.
+        }
         const bool routed_a4 = c.a4 && c.subset != ExpertSubsetKind::None && !c.empty_mask;
         return verify_reduction(label, got, expected,
                                 routed_a4          ? kA4
@@ -450,13 +467,23 @@ int run(Fixture& f, const Case& c, const std::string& label) {
         dy.copy_from_host(reset.data(), dy.size());
         cuda_check(cudaGraphLaunch(executable, execution.stream()), "zero-valid replay");
         failures += verify();
+        std::fill(valid.begin(), valid.end(), width);
+        dv.copy_from_host(valid.data(), dv.size());
+        dy.copy_from_host(reset.data(), dy.size());
+        cuda_check(cudaGraphLaunch(executable, execution.stream()), "full-valid replay");
+        failures += verify();
     }
     cuda_check(cudaGraphExecDestroy(executable), "release executable");
     cuda_check(cudaGraphDestroy(graph), "release graph");
     return failures;
 }
 
-int test_shared_cancellation(bool lowest_bit = false, bool half_subnormal = false) {
+enum class SharedCase { Cancellation, LowestBit, HalfSubnormal, UnsafePlane };
+
+int test_shared_cancellation(SharedCase test_case = SharedCase::Cancellation) {
+    const bool lowest_bit = test_case == SharedCase::LowestBit;
+    const bool unsafe = test_case == SharedCase::UnsafePlane;
+    const bool tiny = test_case == SharedCase::HalfSubnormal || unsafe;
     Fixture fixture;
     const auto set_shared = [](Matrix& matrix, auto fill, float scale = 1.F) {
         auto& packed = matrix.packed[0];
@@ -472,30 +499,30 @@ int test_shared_cancellation(bool lowest_bit = false, bool half_subnormal = fals
         });
         matrix.device.copy_from_host(packed.payload.data(), matrix.stride);
     };
-    set_shared(fixture.shared_gu, [lowest_bit, half_subnormal](auto& bytes) {
+    set_shared(fixture.shared_gu, [lowest_bit, tiny](auto& bytes) {
         // Exact E4M3FN codes:128=0x70,1=0x38. All row scales are1.
         bytes[2]           = 0x70;
         bytes[H + 2]       = 0x70;
         bytes[I * H]       = 0x38;
-        if (!half_subnormal) bytes[I * H + 1] = 0x38;
-        bytes[(I + 1) * H + (half_subnormal ? 3 : 0)] = 0x38;
+        if (!tiny) bytes[I * H + 1] = 0x38;
+        bytes[(I + 1) * H + (tiny ? 3 : 0)] = 0x38;
         if (lowest_bit) {
             bytes[I * H + 3] = 0x38;
             bytes[(I + 1) * H + 1] = 0x38;
         }
     });
-    set_shared(fixture.shared_down, [half_subnormal](auto& bytes) {
+    set_shared(fixture.shared_down, [tiny](auto& bytes) {
         for (int row = 0; row < H; ++row) {
-            if (!half_subnormal) bytes[row * I] = 0x38;
-            bytes[row * I + 1] = half_subnormal ? 0x38 : 0xb8; // Exact E4M3FN +1 or -1.
+            if (!tiny) bytes[row * I] = 0x38;
+            bytes[row * I + 1] = tiny ? 0x38 : 0xb8; // Exact E4M3FN +1 or -1.
         }
-    }, half_subnormal ? std::ldexp(1.F, 31) : (lowest_bit ? 65536.F : 1.F));
+    }, tiny ? std::ldexp(1.F, unsafe ? 54 : 31) : (lowest_bit ? 65536.F : 1.F));
     for (auto& pattern : fixture.patterns) {
         std::fill(pattern.x.begin(), pattern.x.end(), 0.F);
         pattern.x[0] = pattern.x[2] = 1.F;
-        pattern.x[1] = half_subnormal ? 0.F : std::ldexp(1.F, -12);
+        pattern.x[1] = tiny ? 0.F : std::ldexp(1.F, -12);
         if (lowest_bit) pattern.x[3] = std::ldexp(1.F, -23);
-        if (half_subnormal) pattern.x[3] = std::ldexp(1.F, -38);
+        if (tiny) pattern.x[3] = std::ldexp(1.F, unsafe ? -61 : -38);
         pattern.beta = 1.F;
     }
     fixture.base_patterns = fixture.patterns;
@@ -505,10 +532,14 @@ int test_shared_cancellation(bool lowest_bit = false, bool half_subnormal = fals
     // The subnormal case has hidden128 and2^-31; only the second down
     // weight is nonzero, with represented row scale2^31, giving output1.
     // Its GU input and down hidden normalize to minimum half2^-24.
+    // UnsafePlane instead gives [128, 2^-54, ...]. Normalization by 2^7
+    // leaves 2^-47, below the smallest positive third component 2^-46.
+    // The original FP32 activation times the represented row scale 2^54 gives 1.
     // No private staging cast enters the full fused FP64 reference.
     const Case test{128, false, false, true, false, false, ExpertSubsetKind::None,
                     DType::FP32};
-    if (half_subnormal) return run(fixture, test, "shared/prefill-cancellation/half-subnormal/a16");
+    if (unsafe) return run(fixture, test, "shared/prefill-cancellation/unsafe-plane/a16");
+    if (tiny) return run(fixture, test, "shared/prefill-cancellation/half-subnormal/a16");
     return run(fixture, test, lowest_bit ? "shared/prefill-cancellation/lowest-fp32-bit/a16"
                                           : "shared/prefill-cancellation/a16");
 }
@@ -585,10 +616,13 @@ void add_nvfp4_h2048_cases(OpSuite& suite) {
     suite.add(prefix + "shared/prefill-cancellation/a16", [] { return test_shared_cancellation(); },
               {{"format", "nvfp4_h2048"}, {"policy", "a16"}, {"execution", "eager"}});
     suite.add(prefix + "shared/prefill-cancellation/half-subnormal/a16",
-              [] { return test_shared_cancellation(false, true); },
+              [] { return test_shared_cancellation(SharedCase::HalfSubnormal); },
+              {{"format", "nvfp4_h2048"}, {"policy", "a16"}, {"execution", "eager"}});
+    suite.add(prefix + "shared/prefill-cancellation/unsafe-plane/a16",
+              [] { return test_shared_cancellation(SharedCase::UnsafePlane); },
               {{"format", "nvfp4_h2048"}, {"policy", "a16"}, {"execution", "eager"}});
     suite.add(prefix + "shared/prefill-cancellation/lowest-fp32-bit/a16",
-              [] { return test_shared_cancellation(true); },
+              [] { return test_shared_cancellation(SharedCase::LowestBit); },
               {{"format", "nvfp4_h2048"}, {"policy", "a16"}, {"execution", "eager"}});
     std::vector<OpCase> catalogue;
     std::vector<std::pair<Case, std::string>> cases;
@@ -754,6 +788,21 @@ void add_nvfp4_h2048_cases(OpSuite& suite) {
     Case masked_prefill{512, false, true, true, false, false, ExpertSubsetKind::MaskOnes};
     masked_prefill.bank_entries = BankEntries::PoisonMasked;
     add(masked_prefill, "complete/prefill/poisoned-masked-slots");
+    // Each expert sees 32 assignments. Exactly one input is unsafe, in
+    // whichever half the device places token 0. Check every token.
+    Case one_unsafe{1024, false, true, true, false, false};
+    one_unsafe.input_range = InputRange::SingleUnsafe;
+    add(one_unsafe, "complete/prefill/a16/one-unsafe-token");
+    Case paired{1056, false, true, true, false, false, ExpertSubsetKind::All,
+                DType::BF16, MoeEpilogue::AddResidual};
+    paired.indexed = true;
+    paired.bank_entries = BankEntries::Absent;
+    add(paired, "complete/prefill/a16/indexed-absent-pair-and-tail");
+    Case validity{2048, true, true, true, false, false, ExpertSubsetKind::MaskZeros,
+                  DType::BF16, MoeEpilogue::Write, true};
+    add(validity, "validity/prefill/a16/hotspot-masked-write");
+    validity.epilogue = MoeEpilogue::AddResidual;
+    add(validity, "validity/prefill/a16/hotspot-masked-add");
     catalogue.push_back({prefix + "rejections", {{"format", "nvfp4_h2048"}}});
     suite.add(std::move(catalogue), [cases = std::move(cases)](auto selected) {
         Fixture fixture;

@@ -150,9 +150,17 @@ __global__ void prefill_down_kernel(ExpertMatrixDeviceView bank, Matrix shared, 
                 ? middle[plane * I + k0 + column] : __float2half_rn(0.F);
             low_tile[item][column] = active ? low[plane * I + k0 + column] : __float2half_rn(0.F);
         }
-        for (int cell = lane; cell < 16 * prefill_k; cell += 32)
-            weight_tile[warp][cell / prefill_k][cell % prefill_k] =
-                prefill_weight<I>(m, weight_first + cell / prefill_k, k0 + cell % prefill_k);
+        if constexpr (!Shared) {
+            static_assert(!Shared && prefill_k == 16 && prefill_stride % 8 == 0);
+            const int row = lane / 2, column = (lane % 2) * 8;
+            prefill_nvfp4_word<I>(m.packed.codes, m.packed.scales,
+                                    weight_first + row, k0 + column,
+                                    &weight_tile[warp][row][column]);
+        } else {
+            for (int cell = lane; cell < 16 * prefill_k; cell += 32)
+                weight_tile[warp][cell / prefill_k][cell % prefill_k] =
+                    prefill_weight<I>(m, weight_first + cell / prefill_k, k0 + cell % prefill_k);
+        }
         __syncthreads();
         nvcuda::wmma::load_matrix_sync(hi_input, &high_tile[0][0], prefill_stride);
         nvcuda::wmma::load_matrix_sync(mid_input, &middle_tile[0][0], prefill_stride);

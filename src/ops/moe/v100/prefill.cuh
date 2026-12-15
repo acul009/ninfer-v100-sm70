@@ -145,17 +145,7 @@ __global__ void fill_prefill_assignments(Assignments a, kernel::TokenValidity va
 
 template <int Width>
 __device__ __forceinline__ __half prefill_weight(Matrix m, int row, int k) {
-    if (m.fp8) return __float2half_rn(common::decode_e4m3(m.fp8[row * Width + k]));
-    const unsigned packed = m.packed.codes[(row * Width + k) / 2];
-    const unsigned code = (packed >> (4 * (k & 1))) & 15;
-    unsigned high = __byte_perm(0x3e3c3800u, 0x46444240u, code & 7) & 255;
-    high |= (code & 8) << 4;
-    const float value = __half2float(__ushort_as_half(static_cast<unsigned short>(high << 8)));
-    const float scale = common::decode_e4m3(
-        m.packed.scales[common::nvfp4_scale_byte_offset(row, k / 16, Width)]);
-    // E2M1 * finite E4M3FN is exact in FP16 before the bank's matrix divisor:
-    // magnitudes are <=2688 and nonzero magnitudes >=2^-10.
-    return __float2half_rn(value * scale);
+    return __float2half_rn(common::decode_e4m3(m.fp8[row * Width + k]));
 }
 
 __device__ __forceinline__ float prefill_rescale(Matrix m, float acc, int row, int exponent) {
@@ -200,11 +190,13 @@ __global__ void prefill_product_kernel(const BF* x, ExpertMatrixDeviceView bank,
                                        int n, float* intermediate) {
     const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
     const int first = blockIdx.x * prefill_columns;
-    __shared__ int tokens[prefill_rows], slots[prefill_rows];
-    __shared__ float input_scales[prefill_rows];
+    constexpr bool Pair = !Shared;
+    constexpr int tile_rows = Pair ? 2 * prefill_rows : prefill_rows;
+    __shared__ int tokens[tile_rows], slots[tile_rows];
+    __shared__ float input_scales[tile_rows];
     __shared__ int rows, all_safe, expert;
-    if (threadIdx.x == 0) {
-        all_safe = 1;
+    if (Pair ? warp == 0 : threadIdx.x == 0) {
+        if constexpr (!Pair) all_safe = 1;
         if constexpr (Shared) {
             rows = min(prefill_rows, n - int(blockIdx.y) * prefill_rows);
             for (int item = 0; item < rows; ++item) {
@@ -217,7 +209,7 @@ __global__ void prefill_product_kernel(const BF* x, ExpertMatrixDeviceView bank,
             }
         } else {
             if (blockIdx.y >= jobs[E]) {
-                rows = 0;
+                if (lane == 0) rows = 0;
             } else {
                 int lo = 0, hi = E;
                 while (lo + 1 < hi) {
@@ -225,17 +217,31 @@ __global__ void prefill_product_kernel(const BF* x, ExpertMatrixDeviceView bank,
                     if (jobs[mid] <= int(blockIdx.y)) lo = mid;
                     else hi = mid;
                 }
-                expert = lo;
-                const int begin = (int(blockIdx.y) - jobs[lo]) * prefill_rows;
-                rows = min(prefill_rows, counts[lo] - begin);
-                for (int item = 0; item < rows; ++item) {
-                    const int assignment = assignments[offsets[lo] + begin + item];
-                    const int token = assignment / K;
+                if (lane == 0) expert = lo;
+                const int local = int(blockIdx.y) - jobs[lo];
+                const int begin = (local & ~1) * prefill_rows;
+                const int available = min(tile_rows, counts[lo] - begin);
+                // Both CTAs inspect the same immutable assignment pair. Only
+                // the even local job may own a pair, and only for 32 safe rows.
+                const bool present = lane < available;
+                const int id = present ? assignments[offsets[lo] + begin + lane] : 0;
+                const int token = id / K;
+                const bool exact = present && safe[token];
+                const unsigned mask = __ballot_sync(full, exact);
+                const bool paired = mask == full;
+                const int start = (local & 1) * prefill_rows;
+                const int count = paired ? (start ? 0 : tile_rows)
+                                         : min(prefill_rows, available - start);
+                if (lane == 0) {
+                    rows = count;
+                    const unsigned own = (1u << min(prefill_rows, count)) - 1;
+                    all_safe = ((mask >> start) & own) == own;
+                }
+                const int item = lane - start;
+                if (item >= 0 && item < count) {
                     tokens[item] = token;
-                    slots[item] = assignment % K;
-                    if (!safe[token]) all_safe = 0;
-                    input_scales[item] = safe[token]
-                        ? prefill_power_of_two(-exponents[token]) : 1.F;
+                    slots[item] = id % K;
+                    input_scales[item] = exact ? prefill_power_of_two(-exponents[token]) : 1.F;
                 }
             }
         }
@@ -263,18 +269,20 @@ __global__ void prefill_product_kernel(const BF* x, ExpertMatrixDeviceView bank,
         return;
     }
 
-    __shared__ __align__(32) __half activation[prefill_rows][prefill_stride];
+    __shared__ __align__(32) __half activation[tile_rows][prefill_stride];
     __shared__ __align__(32) __half weights[warps][16][prefill_stride];
-    __shared__ __align__(32) float result[warps][prefill_rows][16];
+    __shared__ __align__(32) float result[warps][tile_rows][16];
     nvcuda::wmma::fragment<nvcuda::wmma::matrix_a, 16, 16, 16, __half,
                           nvcuda::wmma::row_major> input;
     nvcuda::wmma::fragment<nvcuda::wmma::matrix_b, 16, 16, 16, __half,
                           nvcuda::wmma::col_major> weight;
-    nvcuda::wmma::fragment<nvcuda::wmma::accumulator, 16, 16, 16, float> accumulator;
+    nvcuda::wmma::fragment<nvcuda::wmma::accumulator, 16, 16, 16, float> accumulator, second;
     nvcuda::wmma::fill_fragment(accumulator, 0.F);
+    const bool paired = Pair && rows == tile_rows;
+    if (paired) nvcuda::wmma::fill_fragment(second, 0.F);
     const int weight_first = first + (warp / 2) * 16 + (warp % 2) * I;
     for (int k0 = 0; k0 < H; k0 += prefill_k) {
-        for (int cell = threadIdx.x; cell < prefill_rows * prefill_k; cell += warps * 32) {
+        for (int cell = threadIdx.x; cell < (paired ? tile_rows : prefill_rows) * prefill_k; cell += warps * 32) {
             const int item = cell / prefill_k, column = cell % prefill_k;
             const int token = item < rows ? tokens[item] : -1;
             activation[item][column] = token < 0
@@ -282,16 +290,31 @@ __global__ void prefill_product_kernel(const BF* x, ExpertMatrixDeviceView bank,
                 : __float2half_rn(__fmul_rn(__bfloat162float(x[token * H + k0 + column]),
                                            input_scales[item]));
         }
-        for (int cell = lane; cell < 16 * prefill_k; cell += 32) {
-            const int row = cell / prefill_k, column = cell % prefill_k;
-            weights[warp][row][column] = prefill_weight<H>(m, weight_first + row, k0 + column);
+        if constexpr (!Shared) {
+            static_assert(!Shared && prefill_k == 16 && prefill_stride % 8 == 0);
+            const int row = lane / 2, column = (lane % 2) * 8;
+            prefill_nvfp4_word<H>(m.packed.codes, m.packed.scales,
+                                    weight_first + row, k0 + column,
+                                    &weights[warp][row][column]);
+        } else {
+            for (int cell = lane; cell < 16 * prefill_k; cell += 32) {
+                const int row = cell / prefill_k, column = cell % prefill_k;
+                weights[warp][row][column] = prefill_weight<H>(m, weight_first + row, k0 + column);
+            }
         }
         __syncthreads();
         nvcuda::wmma::load_matrix_sync(input, &activation[0][0], prefill_stride);
         nvcuda::wmma::load_matrix_sync(weight, &weights[warp][0][0], prefill_stride);
         nvcuda::wmma::mma_sync(accumulator, input, weight, accumulator);
+        if (paired) {
+            nvcuda::wmma::load_matrix_sync(input, &activation[tile_rows / 2][0], prefill_stride);
+            nvcuda::wmma::mma_sync(second, input, weight, second);
+        }
         __syncthreads();
     }
+    if (paired)
+        nvcuda::wmma::store_matrix_sync(&result[warp][tile_rows / 2][0], second, 16,
+                                        nvcuda::wmma::mem_row_major);
     nvcuda::wmma::store_matrix_sync(&result[warp][0][0], accumulator, 16,
                                    nvcuda::wmma::mem_row_major);
     __syncthreads();

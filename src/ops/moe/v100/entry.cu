@@ -193,14 +193,15 @@ __global__ void product(const BF* x, ExpertMatrixDeviceView bank, Matrix shared,
         intermediate[(t * a.slots() + slot) * I + row] = gate / (1.f + expf(-gate)) * up;
 }
 
+#include "ops/moe/v100/prefill_nvfp4.cuh"
 #include "ops/moe/v100/prefill.cuh"
 #include "ops/moe/v100/prefill_down.cuh"
 
 template <bool Projected>
-__global__ void project_down(const float* intermediate, ExpertMatrixDeviceView bank, Matrix shared,
+__device__ __forceinline__ void project_row(const float* intermediate, ExpertMatrixDeviceView bank, Matrix shared,
                              Assignments a, kernel::TokenValidity valid, void* output, bool bf16,
-                             bool add, DownProjection projection) {
-    const int row = blockIdx.x * warps + threadIdx.x / 32, t = blockIdx.y, idx = t * H + row;
+                             bool add, DownProjection projection, int row, int t) {
+    const int idx = t * H + row;
     const bool active = valid.contains(t);
     if (!active && add) return;
     float total      = 0;
@@ -243,6 +244,69 @@ __global__ void project_down(const float* intermediate, ExpertMatrixDeviceView b
         y[idx]  = __float2bfloat16_rn(add ? total + __bfloat162float(y[idx]) : total);
     } else
         static_cast<float*>(output)[idx] = total;
+}
+
+template <bool Projected>
+__global__ void project_down(const float* intermediate, ExpertMatrixDeviceView bank, Matrix shared,
+                             Assignments a, kernel::TokenValidity valid, void* output, bool bf16,
+                             bool add, DownProjection projection) {
+    project_row<Projected>(intermediate, bank, shared, a, valid, output, bf16, add, projection,
+                           blockIdx.x * warps + threadIdx.x / 32, blockIdx.y);
+}
+
+// One warp joins 32 adjacent coordinates of one token. A slot owner
+// publishes a plane or a sentinel. Only unresolved coordinates are repaired.
+__global__ void join_contiguous(const float* intermediate, ExpertMatrixDeviceView bank,
+                                Matrix shared, Assignments a, kernel::TokenValidity valid,
+                                void* output, bool bf16, bool add, DownProjection projection) {
+    static_assert(K + 1 <= 32 && H % (warps * 32) == 0);
+    const int lane = threadIdx.x % 32, t = blockIdx.y;
+    const int first = blockIdx.x * warps * 32 + (threadIdx.x / 32) * 32;
+    const int idx = t * H + first + lane;
+    const bool active = valid.contains(t);
+    if (!active && add) return;
+    constexpr int absent = -1, unsafe = -2;
+    int plane = absent;
+    float coefficient = 0.F;
+    if (active && lane < a.slots()) {
+        Matrix m{};
+        if (a.matrix(t, lane, bank, shared, m)) {
+            const int p = down_plane(t, lane, projection.slots);
+            plane = projection.safe[p] ? p : unsafe;
+            coefficient = lane == a.routed_slots ? a.shared_coefficients[t]
+                                                  : a.coefficients[t * K + lane];
+        }
+    }
+    float total = 0.F;
+    bool contributed = false, repair = false;
+    for (int slot = 0; active && slot < a.slots(); ++slot) {
+        const int p = __shfl_sync(full, plane, slot);
+        if (p == absent) continue;
+        if (p == unsafe) {
+            repair = true;
+            break;
+        }
+        const float value = projection.values[p * H + first + lane];
+        repair |= !isfinite(value);
+        total = fmaf(value, __shfl_sync(full, coefficient, slot), total);
+        contributed = true;
+    }
+    // A nonfinite cell or an unsafe plane must go through the original
+    // warp-uniform row path. No speculative output has been written.
+    unsigned pending = __ballot_sync(full, repair);
+    while (pending) {
+        const int row = first + __ffs(pending) - 1;
+        project_row<true>(intermediate, bank, shared, a, valid, output, bf16, add, projection,
+                          row, t);
+        pending &= pending - 1;
+    }
+    if (repair || (add && !contributed)) return;
+    if (bf16) {
+        auto* y = static_cast<BF*>(output);
+        y[idx]  = __float2bfloat16_rn(add ? total + __bfloat162float(y[idx]) : total);
+    } else {
+        static_cast<float*>(output)[idx] = total;
+    }
 }
 
 void check_route(RouteProfile p) {
@@ -345,9 +409,15 @@ void experts(const Tensor& x, const CudaSwiGLUExperts& weights, ExpertRoutes rou
         const DownProjection projection{
             static_cast<const float*>(prefill.down_projection.data),
             static_cast<const int*>(prefill.down_safe.data), prefill.down_slots};
-        project_down<true><<<dim3(H / warps, n), warps * 32, 0, exec.stream()>>>(
-            mid, weights.bank.down, down, a, validity, out.data, out.dtype == DType::BF16,
-            mode == MoeEpilogue::AddResidual, projection);
+        if (projection.slots == slots) {
+            join_contiguous<<<dim3(H / (warps * 32), n), warps * 32, 0, exec.stream()>>>(
+                mid, weights.bank.down, down, a, validity, out.data, out.dtype == DType::BF16,
+                mode == MoeEpilogue::AddResidual, projection);
+        } else {
+            project_down<true><<<dim3(H / warps, n), warps * 32, 0, exec.stream()>>>(
+                mid, weights.bank.down, down, a, validity, out.data, out.dtype == DType::BF16,
+                mode == MoeEpilogue::AddResidual, projection);
+        }
     } else {
         project_down<false><<<dim3(H / warps, n), warps * 32, 0, exec.stream()>>>(
             mid, weights.bank.down, down, a, validity, out.data, out.dtype == DType::BF16,

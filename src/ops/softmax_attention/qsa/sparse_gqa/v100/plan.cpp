@@ -21,7 +21,7 @@ SparseGqaPlan select_sparse_gqa_plan(KvCacheStorage storage, int tokens, int bat
         heads.query != 16 || heads.kv != 2)
         return direct;
     auto plan = direct;
-    if (bucket >= ContextBucket::K32 && bucket <= ContextBucket::K128) {
+    if (bucket >= ContextBucket::K8 && bucket <= ContextBucket::K128) {
         plan.splits  = volta::partitions;
         plan.partial = true;
     }

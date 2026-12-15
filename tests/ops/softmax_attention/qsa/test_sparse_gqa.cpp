@@ -871,7 +871,7 @@ int graph_update(DeviceContext& device, int tokens, int batch,
 int graph_patch(DeviceContext& device, KvCacheStorage storage, int kv_heads, bool padded,
                 int query_heads = 0, int short_tokens = 0, int batch = 4) {
     const int tokens     = short_tokens ? short_tokens : query_heads == 16 ? 16 : 4;
-    const int history    = query_heads == 16 ? 8192 : 256;
+    const int history    = batch == 1 ? 16385 : query_heads == 16 ? 8192 : 256;
     const auto execution = device.execution_view();
     Fixture f(tokens, batch, history, padded, storage, false,
               query_heads     ? query_heads
@@ -896,6 +896,8 @@ int graph_patch(DeviceContext& device, KvCacheStorage storage, int kv_heads, boo
     updated.instantiate(initial);
     std::vector<DecodeGraphKernelPatch> patches;
     std::vector<DecodeGraphDefinition> definitions;
+    std::vector<ops::OpGraphProfile> profiles;
+    std::vector<std::size_t> representative, capacities;
     for (auto bucket : ops::kAllContextBuckets) {
         f.bucket = bucket;
         patches.emplace_back().capture(stream, launch);
@@ -905,11 +907,35 @@ int graph_patch(DeviceContext& device, KvCacheStorage storage, int kv_heads, boo
                       << '\n';
             return 1;
         }
+        // A caller can reuse the first patch for every bucket with the same profile.
+        const auto profile = ops::qsa_sparse_gqa_graph_profile(
+            storage, f.q_heads, f.kv_heads, bucket, batch, tokens, sms);
+        const auto index = std::find(profiles.begin(), profiles.end(), profile) - profiles.begin();
+        profiles.push_back(profile);
+        representative.push_back(index);
+        capacities.push_back(ops::qsa_sparse_gqa_workspace_capacity_bytes(
+            storage, f.q_heads, f.kv_heads, bucket, batch, tokens, tokens, sms));
+        const auto same_launch = [](const cudaKernelNodeParams& a, const cudaKernelNodeParams& b) {
+            const auto shape = [](dim3 d) { return std::tuple{d.x, d.y, d.z}; };
+            return a.func == b.func && shape(a.gridDim) == shape(b.gridDim) &&
+                   shape(a.blockDim) == shape(b.blockDim) && a.sharedMemBytes == b.sharedMemBytes;
+        };
+        const auto params = patches.back().params();
+        const auto first  = patches[index].params();
+        if (capacities.back() != capacities[index] ||
+            !std::equal(params.begin(), params.end(), first.begin(), same_launch)) {
+            std::cerr << "Equal sparse GQA profiles changed scratch or launch at "
+                      << ops::context_bucket_name(bucket) << '\n';
+            return 1;
+        }
     }
     const std::array steps{
         std::tuple{ContextBucket::K2, query_heads == 16 ? 2048 : 253, 512},
         std::tuple{ContextBucket::K8, query_heads == 16 ? 8191 : 129, query_heads == 16 ? 512 : 17},
-        std::tuple{ContextBucket::K32, 65, 1},
+        std::tuple{ContextBucket::K16, std::min(history, 8193), batch == 1 ? 512 : 1},
+        std::tuple{ContextBucket::K32, batch == 1 ? 16385 : 65, 1},
+        std::tuple{ContextBucket::K16, 66, 0},
+        std::tuple{ContextBucket::K8, 65, 0},
         std::tuple{ContextBucket::K64, 191, 0},
         std::tuple{ContextBucket::K256, 127, 28},
         std::tuple{ContextBucket::K512, 131, 10},
@@ -923,13 +949,15 @@ int graph_patch(DeviceContext& device, KvCacheStorage storage, int kv_heads, boo
         const auto bucket_index = static_cast<std::size_t>(bucket);
         const auto label =
             std::string(ops::context_bucket_name(bucket)) + ", cap=" + std::to_string(cap);
-        patched.update_slice(slice, patches.at(bucket_index));
+        // Empty partitions must not leak stale NaNs into a nonempty result.
+        scratch.fill(0xff);
+        patched.update_slice(slice, patches.at(representative.at(bucket_index)));
         patched.upload(stream);
         patched.launch(stream);
         device.synchronize();
         failures += verify(f, "QSA node patch " + label) + scratch.verify_guards(label);
         f.out.fill(0xff);
-        CUDA_CHECK(cudaStreamSynchronize(nullptr));
+        scratch.fill(0xff);
         updated.update(definitions.at(bucket_index));
         updated.upload(stream);
         updated.launch(stream);
@@ -954,9 +982,9 @@ int check_capacity(KvCacheStorage storage, int heads, int kv_heads, int batch, i
 }
 
 #if NINFER_TARGET_V100
-int verify_small_query_replay(DeviceContext& device, int tokens, int heads, int kv_heads) {
+int verify_small_query_replay(DeviceContext& device, int tokens, int heads, int kv_heads,
+                              ContextBucket bucket = ContextBucket::K32) {
     constexpr auto storage = KvCacheStorage::BFloat16;
-    constexpr auto bucket = ContextBucket::K32;
     const auto execution = device.execution_view();
     const int sms = execution.multiprocessor_count();
     Fixture f(tokens, 1, 2051, true, storage, false, heads, kv_heads);
@@ -983,7 +1011,7 @@ int verify_small_query_replay(DeviceContext& device, int tokens, int heads, int 
     for (int step = 0; step < 5; ++step) {
         // The same captured geometry sees 2K+ selected rows, two uniform-score rows,
         // zero rows, a partial four-token block, and then the original full selection.
-        f.history = step == 1 ? 2 : step == 3 ? 65 : 2051;
+        f.history = step == 1 ? 2 : step == 3 ? 67 : 2051;
         f.reset(step == 2 ? 2 : 0, step == 1 || step == 3 ? 0 : 512, 3.0F);
         if (step == 1) {
             std::fill(f.qhost.begin(), f.qhost.end(), f32_to_bf16(0.0F));
@@ -996,7 +1024,17 @@ int verify_small_query_replay(DeviceContext& device, int tokens, int heads, int 
                 }
             }
             f.upload();
+        } else if (step == 3) {
+            // The final query sees three rows on the second page with logits -256, +256, -256.
+            std::fill_n(f.qhost.end() - heads * 256, heads * 256, f32_to_bf16(1.F));
+            const int page = f.tables[f.selectors[0] * f.table_stride + 1];
+            for (int h = 0; h < kv_heads; ++h)
+                for (int row = 0; row < 3; ++row)
+                    std::fill_n(f.keys.host.data() + f.keys.offset(0, h, row, page), 256,
+                                f32_to_bf16(row == 1 ? 16.F : -16.F));
+            f.upload();
         }
+        scratch.fill(0xff);
         graph.launch(device.stream());
         device.synchronize();
         failures += verify(f, "small query replay phase " + std::to_string(step));
@@ -1541,6 +1579,23 @@ int main(int argc, char** argv) {
                                            true, ContextBucket::K32, 16);
                   },
                   {{"format", "bf16"}, {"suite", "qwen4"}});
+    }
+    suite.add("sparse_gqa/bf16/qwen4/small_query/bucket_patch_t1", [] {
+        return graph_patch(cuda_environment().context, KvCacheStorage::BFloat16, 2, false, 16, 1, 1);
+    }, {{"format", "bf16"}, {"suite", "qwen4"}});
+    for (auto bucket : {ContextBucket::K8, ContextBucket::K16}) {
+        suite.add("sparse_gqa/bf16/qwen4/small_query/replay_" +
+                      std::string(ops::context_bucket_name(bucket)),
+                  [=] {
+                      return verify_small_query_replay(cuda_environment().context, 2, 16, 2, bucket);
+                  },
+                  {{"format", "bf16"}, {"suite", "qwen4"}});
+    }
+    for (int t : {1, 2, 3}) {
+        for (int history : {2049, 8193}) {
+            add_case(suite, t, 1, history, history == 8193, 512, 3.F, false,
+                     KvCacheStorage::BFloat16, t, 16, false, 2);
+        }
     }
     suite.add("sparse_gqa/bf16/qwen4/small_query/bucket_patch", [] {
         return graph_patch(cuda_environment().context, KvCacheStorage::BFloat16, 2, true, 16, 2, 1);
